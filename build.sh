@@ -12,6 +12,9 @@
 #   --velox-build-root=<dir>         velox build dir (generated headers)
 #   --velox-dependency-prefix=<dir>  third-party deps prefix (folly/fmt/glog...)
 #   --inline-core=<ON|OFF>           inline the core into the plugin (default ON)
+#   --build-tests=<ON|OFF>           build the standalone tests (default ON)
+#   --run-tests=<ON|OFF>             run ctest after building (default ON;
+#                                    forced OFF when --build-tests=OFF)
 #   --build-dir=<dir>                build dir (default: <repo>/_build/build)
 #   --install-prefix=<dir>           install prefix (default: <repo>/dist)
 #   --build-type=<type>              Release|Debug (default: Release)
@@ -39,6 +42,7 @@ BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 
 BUILD_TESTS="ON"
+RUN_TESTS="ON"
 VELOX_ROOT=""
 VELOX_BUILD_ROOT=""
 VELOX_DEPENDENCY_PREFIX=""
@@ -52,12 +56,14 @@ die() {
 }
 
 usage() {
-    sed -n '2,32p' "$0" | sed -e 's/^# \{0,1\}//'
+    # Print the leading comment block (lines from 2 until the first blank line).
+    sed -n '2,/^$/p' "$0" | sed -e 's/^# \{0,1\}//'
 }
 
 set_opt() { # $1 = option name, $2 = value
     case "$1" in
         --build-tests) BUILD_TESTS="$2" ;;
+        --run-tests) RUN_TESTS="$2" ;;
         --velox-root) VELOX_ROOT="$2" ;;
         --velox-build-root) VELOX_BUILD_ROOT="$2" ;;
         --velox-dependency-prefix) VELOX_DEPENDENCY_PREFIX="$2" ;;
@@ -107,6 +113,7 @@ CMAKE_ARGS=(
 
 if [[ "${BUILD_TESTS}" == "OFF" ]]; then
     CMAKE_ARGS+=(-DOMNI_SUBOP_BUILD_TESTS=OFF)
+    RUN_TESTS="OFF" # nothing to run when the tests are not built
 fi
 
 if [ -n "${VELOX_ROOT}" ]; then
@@ -137,6 +144,7 @@ fi
 echo "build dir:      ${BUILD_DIR}"
 echo "install prefix: ${INSTALL_PREFIX}"
 echo "build type:     ${BUILD_TYPE}"
+echo "run tests:      ${RUN_TESTS}"
 if [ -n "${VELOX_ROOT}" ]; then
     echo "velox root:     ${VELOX_ROOT}"
 fi
@@ -144,7 +152,14 @@ fi
 cmake -S "${ROOT}" -B "${BUILD_DIR}" \
     "${CMAKE_ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 cmake --build "${BUILD_DIR}" -j"${JOBS}"
-ctest --test-dir "${BUILD_DIR}" --output-on-failure
+if [[ "${RUN_TESTS}" == "ON" ]]; then
+    ctest --test-dir "${BUILD_DIR}" --output-on-failure
+else
+    echo "skipping ctest (run-tests=${RUN_TESTS})"
+fi
+
+rm -rf "${INSTALL_PREFIX}"
+
 cmake --install "${BUILD_DIR}"
 
 echo "installed to: ${INSTALL_PREFIX}"

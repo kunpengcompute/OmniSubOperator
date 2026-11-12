@@ -39,6 +39,7 @@ option(OMNI_SUBOP_BUILD_TESTS "Build standalone micro-operator tests" ON)
 option(OMNI_SUBOP_BUILD_BENCHMARKS "Build equivalent-output microbenchmarks" OFF)
 option(OMNI_SUBOP_BUILD_VELOX_PLUGIN "Build the ESB velox plugin .so" OFF)
 option(OMNI_SUBOP_BUILD_MD5_VELOX_PLUGIN "Build the MD5 velox plugin .so" OFF)
+option(OMNI_SUBOP_BUILD_SORT_VELOX_PLUGIN "Build the sort velox plugin .so" OFF)
 option(
     OMNI_SUBOP_ENABLE_ISAL_CRYPTO_MD5
     "Require ISA-L Crypto multi-buffer MD5; configure fails when it is missing"
@@ -212,6 +213,7 @@ if(OMNI_SUBOP_BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
 endif()
 
-if(OMNI_SUBOP_BUILD_VELOX_PLUGIN OR OMNI_SUBOP_BUILD_MD5_VELOX_PLUGIN)
+if(OMNI_SUBOP_BUILD_VELOX_PLUGIN OR OMNI_SUBOP_BUILD_MD5_VELOX_PLUGIN
+   OR OMNI_SUBOP_BUILD_SORT_VELOX_PLUGIN)
     add_subdirectory(src/plugins/velox)
 endif()
