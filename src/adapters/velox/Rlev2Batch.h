@@ -174,6 +174,20 @@ static inline int32_t Rlev2NextBatchHookImpl(
     rlev2ToKernel(*st, k);
     const int32_t rc =
         omni_subop_rlev2_next_batch(&k, out, num_values, out_num);
+    if (rc != OMNI_SUBOP_OK && rc != OMNI_SUBOP_NEED_INPUT) {
+        fprintf(
+            stderr,
+            "[rlev2 plugin][FATAL] op=next_batch rc=%d num=%d out_num=%d "
+            "type=%d first_byte=0x%x run_len=%lu run_read=%lu bit_size=%lu "
+            "byte_size=%lu bits_left=%u hdr_stage_len=%u val_bits=%u "
+            "phase=%u plen=%u cap=%u window=%ld signed=%u\n",
+            rc, num_values, *out_num, (int)k.type, (int)k.first_byte,
+            (unsigned long)k.run_length, (unsigned long)k.run_read,
+            (unsigned long)k.bit_size, (unsigned long)k.byte_size,
+            k.bits_left, k.hdr_stage_len, k.val_stage_bits, k.phase,
+            k.patch_list_len, k.unpacked_capacity,
+            (long)(k.buf_end - k.buf_start), k.is_signed);
+    }
     rlev2FromKernel(k, *st);
     return rc;
 }
@@ -185,6 +199,20 @@ static inline int32_t Rlev2SkipHookImpl(
     OmniSubOpRlev2State k;
     rlev2ToKernel(*st, k);
     const int32_t rc = omni_subop_rlev2_skip_values(&k, num_values, out_skipped);
+    if (rc != OMNI_SUBOP_OK && rc != OMNI_SUBOP_NEED_INPUT) {
+        fprintf(
+            stderr,
+            "[rlev2 plugin][FATAL] op=skip rc=%d num=%lu skipped=%lu "
+            "type=%d first_byte=0x%x run_len=%lu run_read=%lu bit_size=%lu "
+            "byte_size=%lu bits_left=%u hdr_stage_len=%u val_bits=%u "
+            "phase=%u plen=%u cap=%u window=%ld signed=%u\n",
+            rc, (unsigned long)num_values, (unsigned long)*out_skipped,
+            (int)k.type, (int)k.first_byte, (unsigned long)k.run_length,
+            (unsigned long)k.run_read, (unsigned long)k.bit_size,
+            (unsigned long)k.byte_size, k.bits_left, k.hdr_stage_len,
+            k.val_stage_bits, k.phase, k.patch_list_len, k.unpacked_capacity,
+            (long)(k.buf_end - k.buf_start), k.is_signed);
+    }
     rlev2FromKernel(k, *st);
     return rc;
 }
