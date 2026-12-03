@@ -1,6 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# OmniSubOperator velox plugin: libomni_subop_velox_plugin.so
+# OmniSubOperator velox plugins:
+#   libomni_subop_velox_plugin.so        ESB string-extraction hook
+#   libomni_subop_velox_md5_plugin.so    MD5 ordinary/fused hooks
 #
 # Build modes
 # -----------
@@ -8,19 +10,20 @@
 #      cmake -S OmniSubOperator -B build -DOMNI_SUBOP_BUILD_VELOX_PLUGIN=ON \
 #            -DVELOX_ROOT=<velox repo root> [-DVELOX_BUILD_ROOT=...] \
 #            [-DVELOX_DEPENDENCY_PREFIX=<deps prefix>]
+#      The MD5 plugin is selected with -DOMNI_SUBOP_BUILD_MD5_VELOX_PLUGIN=ON.
 #
 # B) In-tree from a velox build (matches the fork's existing subOp plugins):
 #      add_subdirectory(<OmniSubOperator>/src/plugins/velox <velox-build>/omni_subop)
 #    The velox build provides global include directories and the `velox_exec`
 #    target; the core library is picked up via find_package.
 #
-# The plugin intentionally does NOT link velox: velox symbols (including the
-# RowContainer hook API) are resolved at load time from the host process, which
-# must export its dynamic symbols. Only libomni_subop is linked.
+# The plugins intentionally do NOT link velox: velox symbols (including the
+# RowContainer and MD5 hook APIs) are resolved at load time from the host
+# process, which must export its dynamic symbols. Only libomni_subop is linked.
 
 cmake_minimum_required(VERSION 3.14)
 
-project(omni_subop_velox_plugin LANGUAGES CXX)
+project(omni_subop_velox_plugins LANGUAGES CXX)
 
 # Inline the micro-operator core into the plugin translation unit. This removes
 # the per-row cross-library callback overhead (accessor/sink calls become
@@ -28,7 +31,11 @@ project(omni_subop_velox_plugin LANGUAGES CXX)
 # against an intrusive in-tree implementation. Turn OFF to keep the core in
 # libomni_subop.so only.
 option(OMNI_SUBOP_VELOX_PLUGIN_INLINE_CORE
-       "Inline the micro-operator core into the velox plugin" ON)
+       "Inline the ESB micro-operator core into the velox plugin" ON)
+option(OMNI_SUBOP_MD5_VELOX_PLUGIN_INLINE_CORE
+       "Inline the MD5 micro-operator core into the velox MD5 plugin" ON)
+option(OMNI_SUBOP_MD5_VELOX_PLUGIN_TRACE
+       "Emit one-time MD5 experiment trace messages" OFF)
 
 if(TARGET omni_subop)
     set(OMNI_SUBOP_VELOX_PLUGIN_CORE omni_subop)
@@ -37,57 +44,139 @@ else()
     set(OMNI_SUBOP_VELOX_PLUGIN_CORE omni_subop::omni_subop)
 endif()
 
-add_library(omni_subop_velox_plugin SHARED ExtractStringsBatchVeloxPlugin.cpp)
-target_compile_features(omni_subop_velox_plugin PRIVATE cxx_std_17)
-target_link_libraries(
-    omni_subop_velox_plugin PRIVATE ${OMNI_SUBOP_VELOX_PLUGIN_CORE})
+if(OMNI_SUBOP_BUILD_VELOX_PLUGIN)
+    add_library(omni_subop_velox_plugin SHARED ExtractStringsBatchVeloxPlugin.cpp)
+    target_compile_features(omni_subop_velox_plugin PRIVATE cxx_std_17)
+    target_link_libraries(
+        omni_subop_velox_plugin PRIVATE ${OMNI_SUBOP_VELOX_PLUGIN_CORE})
 
-if(OMNI_SUBOP_VELOX_PLUGIN_INLINE_CORE)
-    target_compile_definitions(
-        omni_subop_velox_plugin PRIVATE OMNI_SUBOP_INLINE_CORE=1)
-endif()
+    if(OMNI_SUBOP_VELOX_PLUGIN_INLINE_CORE)
+        target_compile_definitions(
+            omni_subop_velox_plugin PRIVATE OMNI_SUBOP_INLINE_CORE=1)
+    endif()
 
-# dl_iterate_phdr / dlopen (used to promote the host velox library to the
-# global symbol scope before the first call into it).
-target_link_libraries(omni_subop_velox_plugin PRIVATE ${CMAKE_DL_LIBS})
+    # dl_iterate_phdr / dlopen (used to promote the host velox library to the
+    # global symbol scope before the first call into it).
+    target_link_libraries(omni_subop_velox_plugin PRIVATE ${CMAKE_DL_LIBS})
 
-if(TARGET velox_exec)
-    # In-tree velox build: include directories come from velox's globals.
-    message(
-        STATUS
-            "OmniSubOperator velox plugin: building inside a velox build tree")
-else()
-    if(NOT VELOX_ROOT)
+    if(TARGET velox_exec)
+        # In-tree velox build: include directories come from velox's globals.
         message(
-            FATAL_ERROR
-                "Standalone plugin build requires -DVELOX_ROOT=<velox repo root>")
+            STATUS
+                "OmniSubOperator velox plugin: building inside a velox build tree")
+    else()
+        if(NOT VELOX_ROOT)
+            message(
+                FATAL_ERROR
+                    "Standalone plugin build requires -DVELOX_ROOT=<velox repo root>")
+        endif()
+        target_include_directories(omni_subop_velox_plugin PRIVATE ${VELOX_ROOT})
+        if(VELOX_BUILD_ROOT)
+            target_include_directories(
+                omni_subop_velox_plugin PRIVATE ${VELOX_BUILD_ROOT})
+        endif()
+        if(VELOX_DEPENDENCY_PREFIX)
+            target_include_directories(
+                omni_subop_velox_plugin PRIVATE ${VELOX_DEPENDENCY_PREFIX}/include)
+        endif()
     endif()
-    target_include_directories(omni_subop_velox_plugin PRIVATE ${VELOX_ROOT})
-    if(VELOX_BUILD_ROOT)
-        target_include_directories(
-            omni_subop_velox_plugin PRIVATE ${VELOX_BUILD_ROOT})
+
+    target_compile_options(omni_subop_velox_plugin PRIVATE -O3)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(omni_subop_velox_plugin PRIVATE -Wall -Wextra)
     endif()
-    if(VELOX_DEPENDENCY_PREFIX)
-        target_include_directories(
-            omni_subop_velox_plugin PRIVATE ${VELOX_DEPENDENCY_PREFIX}/include)
+
+    set_target_properties(
+        omni_subop_velox_plugin
+        PROPERTIES PREFIX "lib"
+                   OUTPUT_NAME "omni_subop_velox_plugin"
+                   POSITION_INDEPENDENT_CODE ON
+                   # libomni_subop.so is installed next to this plugin; resolve it
+                   # via $ORIGIN so no LD_LIBRARY_PATH is required at runtime.
+                   INSTALL_RPATH "$ORIGIN")
+
+    if(NOT TARGET velox_exec)
+        include(GNUInstallDirs)
+        install(TARGETS omni_subop_velox_plugin DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
     endif()
 endif()
 
-target_compile_options(omni_subop_velox_plugin PRIVATE -O3)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(omni_subop_velox_plugin PRIVATE -Wall -Wextra)
-endif()
+if(OMNI_SUBOP_BUILD_MD5_VELOX_PLUGIN)
+    # The MD5 plugin is a separate DSO: both plugins export the Gluten plugin
+    # entry points (registerUdf/getNumUdf/...) and must not be linked together.
+    set(OMNI_SUBOP_MD5_PLUGIN_SOURCES Md5VeloxRegistration.cpp)
+    if(OMNI_SUBOP_MD5_VELOX_PLUGIN_INLINE_CORE)
+        list(APPEND OMNI_SUBOP_MD5_PLUGIN_SOURCES
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/Md5Context.cpp)
+    endif()
+    add_library(
+        omni_subop_velox_md5_plugin SHARED
+        ${OMNI_SUBOP_MD5_PLUGIN_SOURCES})
+    target_compile_features(omni_subop_velox_md5_plugin PRIVATE cxx_std_17)
+    target_link_libraries(omni_subop_velox_md5_plugin PRIVATE ${CMAKE_DL_LIBS})
+    if(OMNI_SUBOP_MD5_VELOX_PLUGIN_TRACE)
+        target_compile_definitions(
+            omni_subop_velox_md5_plugin PRIVATE OMNI_SUBOP_TRACE=1)
+    endif()
 
-set_target_properties(
-    omni_subop_velox_plugin
-    PROPERTIES PREFIX "lib"
-               OUTPUT_NAME "omni_subop_velox_plugin"
-               POSITION_INDEPENDENT_CODE ON
-               # libomni_subop.so is installed next to this plugin; resolve it
-               # via $ORIGIN so no LD_LIBRARY_PATH is required at runtime.
-               INSTALL_RPATH "$ORIGIN")
+    if(OMNI_SUBOP_MD5_VELOX_PLUGIN_INLINE_CORE)
+        target_include_directories(
+            omni_subop_velox_md5_plugin
+            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../)
+        target_compile_definitions(
+            omni_subop_velox_md5_plugin
+            PRIVATE OMNI_SUBOP_INLINE_CORE=1)
+    else()
+        target_link_libraries(
+            omni_subop_velox_md5_plugin
+            PRIVATE ${OMNI_SUBOP_VELOX_PLUGIN_CORE})
+    endif()
+    if(OMNI_SUBOP_MD5_VELOX_PLUGIN_INLINE_CORE AND TARGET omni_subop_isal_crypto)
+        target_link_libraries(
+            omni_subop_velox_md5_plugin PRIVATE omni_subop_isal_crypto)
+    endif()
+    if(VELOX_LIBRARY)
+        target_link_libraries(
+            omni_subop_velox_md5_plugin
+            PRIVATE ${VELOX_LIBRARY})
+    endif()
 
-if(NOT TARGET velox_exec)
+    if(NOT TARGET velox_exec)
+        if(NOT VELOX_ROOT)
+            message(
+                FATAL_ERROR
+                    "Standalone MD5 plugin build requires -DVELOX_ROOT=<velox repo root>")
+        endif()
+        target_include_directories(
+            omni_subop_velox_md5_plugin PRIVATE ${VELOX_ROOT})
+        if(VELOX_BUILD_ROOT)
+            target_include_directories(
+                omni_subop_velox_md5_plugin PRIVATE ${VELOX_BUILD_ROOT})
+        endif()
+        if(VELOX_DEPENDENCY_PREFIX)
+            target_include_directories(
+                omni_subop_velox_md5_plugin
+                PRIVATE
+                ${VELOX_DEPENDENCY_PREFIX}/include)
+        endif()
+    endif()
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(
+            omni_subop_velox_md5_plugin PRIVATE -O3 -Wall -Wextra)
+        target_link_options(
+            omni_subop_velox_md5_plugin PRIVATE "LINKER:--exclude-libs,ALL")
+    endif()
+
+    set_target_properties(
+        omni_subop_velox_md5_plugin
+        PROPERTIES PREFIX "lib"
+                   OUTPUT_NAME "omni_subop_velox_md5_plugin"
+                   POSITION_INDEPENDENT_CODE ON
+                   INSTALL_RPATH "$ORIGIN")
+
     include(GNUInstallDirs)
-    install(TARGETS omni_subop_velox_plugin DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
+    install(
+        TARGETS omni_subop_velox_md5_plugin
+        DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()

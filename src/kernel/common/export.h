@@ -4,6 +4,9 @@
  *
  * OmniSubOperator: shared micro-operator library for native engines
  * (velox / OmniOperator). Export macro definitions.
+ *
+ * The macros are language neutral so the same header can be included from C
+ * and C++ translation units.
  */
 
 #ifndef OMNI_SUBOP_EXPORT_H
