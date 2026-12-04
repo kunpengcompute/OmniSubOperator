@@ -25,7 +25,7 @@
 #include "vector/decoded_vector.h"
 
 /* OmniSubOperator C ABI */
-#include "kernel/hash_keys_batch.h"
+#include "kernel/common/keyhasher/hash_keys_batch.h"
 
 namespace omni_subop {
 namespace omniruntime_adapter {

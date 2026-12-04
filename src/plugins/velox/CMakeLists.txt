@@ -104,7 +104,8 @@ endif()
 # Requires -DVELOX_LIBRARY=<dir>/libvelox.so; the target is SKIPPED with a
 # status message when it is not provided so the plugin above still builds.
 if(VELOX_LIBRARY AND EXISTS "${VELOX_LIBRARY}")
-    set(OMNI_SUBOP_KEYHASHER_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+    set(OMNI_SUBOP_KEYHASHER_CORE_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/common/keyhasher")
     add_library(hash_keys_velox_plugin SHARED
         HashKeysBatchVeloxPlugin.cpp
         ${OMNI_SUBOP_KEYHASHER_CORE_DIR}/hash_keys_batch.cpp

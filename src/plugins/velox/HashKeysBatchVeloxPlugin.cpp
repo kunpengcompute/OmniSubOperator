@@ -17,8 +17,8 @@
 #include <vector>
 
 /* OmniSubOperator kernel + velox adapter */
-#include "kernel/hash_keys_batch.h"
-#include "kernel/hash_keys_rows_batch.h"
+#include "kernel/common/keyhasher/hash_keys_batch.h"
+#include "kernel/common/keyhasher/hash_keys_rows_batch.h"
 #include "adapters/velox/HashKeysBatch.h"
 
 /* velox headers — resolved from host process (plugin does not link velox) */

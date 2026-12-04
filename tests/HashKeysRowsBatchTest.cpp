@@ -12,9 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "kernel/hash_keys_rows_batch.h"
-#include "kernel/hash_keys_batch.h"  /* For column-form comparison */
-#include "kernel/hash_primitives.h"  /* For adapter-math replication in tests */
+#include "kernel/common/keyhasher/hash_keys_rows_batch.h"
+#include "kernel/common/keyhasher/hash_keys_batch.h"  /* For column-form comparison */
+#include "kernel/common/keyhasher/hash_primitives.h"  /* For adapter-math replication in tests */
 
 static int tests_run = 0;
 static int tests_pass = 0;

@@ -32,8 +32,8 @@
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/SelectivityVector.h"
 
-#include "kernel/hash_keys_batch.h"
-#include "kernel/hash_primitives.h"
+#include "kernel/common/keyhasher/hash_keys_batch.h"
+#include "kernel/common/keyhasher/hash_primitives.h"
 #include "adapters/velox/HashKeysBatch.h"
 
 using namespace facebook::velox;

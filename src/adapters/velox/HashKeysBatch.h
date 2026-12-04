@@ -31,9 +31,9 @@
 #include "velox/exec/ContainerRowSerde.h"
 
 /* OmniSubOperator C ABI + XXH3 primitive (same math as the kernel core) */
-#include "kernel/hash_keys_batch.h"
-#include "kernel/hash_keys_rows_batch.h"
-#include "kernel/hash_primitives.h"
+#include "kernel/common/keyhasher/hash_keys_batch.h"
+#include "kernel/common/keyhasher/hash_keys_rows_batch.h"
+#include "kernel/common/keyhasher/hash_primitives.h"
 
 #include <string>
 #include <vector>

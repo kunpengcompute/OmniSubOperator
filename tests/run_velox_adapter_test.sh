@@ -20,8 +20,8 @@ g++ -O3 -DNDEBUG -DOMNI_SUBOP_BUILD -DOMNI_SUBOP_INLINE_CORE \
   -I"${VEP}" -I"${VEP}/_build/release" \
   -isystem "${VEP}/velox" -isystem "${VEP}/velox/external" \
   "${OSUB}/tests/hash_velox_adapter_test.cpp" \
-  "${OSUB}/src/kernel/hash_keys_batch.cpp" \
-  "${OSUB}/src/kernel/hash_keys_rows_batch.cpp" \
+  "${OSUB}/src/kernel/common/keyhasher/hash_keys_batch.cpp" \
+  "${OSUB}/src/kernel/common/keyhasher/hash_keys_rows_batch.cpp" \
   -L"$(dirname "${VELOX_SO}")" -Wl,-rpath,"$(dirname "${VELOX_SO}")" \
   -Wl,--allow-shlib-undefined \
   -L/usr/local/lib64 -lfmt \
