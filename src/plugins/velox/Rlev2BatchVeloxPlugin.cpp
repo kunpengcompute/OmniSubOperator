@@ -23,7 +23,7 @@
 
 /* OmniSubOperator kernel + velox adapter */
 #include "adapters/velox/Rlev2Batch.h"
-#include "kernel/rlev2_batch.h"
+#include "kernel/common/rlev2/rlev2_batch.h"
 
 namespace {
 

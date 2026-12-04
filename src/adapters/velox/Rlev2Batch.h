@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #include "kernel/common/error_code.h"
-#include "kernel/rlev2_batch.h"
+#include "kernel/common/rlev2/rlev2_batch.h"
 
 namespace omni_subop {
 namespace velox_adapter {

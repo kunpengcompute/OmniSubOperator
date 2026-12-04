@@ -20,7 +20,7 @@
 
 #include "kernel/common/error_code.h"
 #include "kernel/common/export.h"
-#include "kernel/common/version.h"
+#include "kernel/common/rlev2/version.h"
 
 #ifdef __cplusplus
 extern "C" {

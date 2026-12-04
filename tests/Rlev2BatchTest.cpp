@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include "kernel/rlev2_batch.h"
+#include "kernel/common/rlev2/rlev2_batch.h"
 
 /* ---------------------------------------------------------------------------
  * Shared reference helpers.

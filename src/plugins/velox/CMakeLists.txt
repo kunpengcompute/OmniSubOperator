@@ -103,7 +103,7 @@ endif()
 # DT_NEEDED on libvelox.so is required.
 add_library(rlev2_velox_plugin SHARED
     Rlev2BatchVeloxPlugin.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/rlev2_batch.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/common/rlev2/rlev2_batch.cpp)
 target_compile_features(rlev2_velox_plugin PRIVATE cxx_std_17)
 target_include_directories(rlev2_velox_plugin PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../..)
