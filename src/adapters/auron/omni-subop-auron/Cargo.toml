@@ -1,0 +1,42 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+[package]
+name = "omni-subop-auron"
+description = "Apache Auron (arrow-row) adapter for the OmniSubOperator string micro-operator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+omni-subop-sys = { path = "../omni-subop-sys" }
+
+# The arrow glue: building the output arrays (sink) and the end-to-end session.
+# Feature gated so the row parsing / FFI layer can be built and tested on its
+# own; inside Auron the arrow dependencies resolve through its own Cargo graph
+# (Auron patches arrow-rs to a pinned git revision).
+[features]
+default = []
+arrow = ["dep:arrow-buffer", "dep:arrow-data", "dep:arrow-array", "dep:arrow-schema"]
+
+[dependencies.arrow-buffer]
+version = "55.2.0"
+optional = true
+
+[dependencies.arrow-data]
+version = "55.2.0"
+optional = true
+
+[dependencies.arrow-array]
+version = "55.2.0"
+optional = true
+
+[dependencies.arrow-schema]
+version = "55.2.0"
+optional = true
+
+[dev-dependencies]
+# Round-trip tests compare the micro-operator output against arrow's own
+# RowConverter::convert_rows, which is the reference implementation.
+arrow-row = "55.2.0"
+arrow-array = "55.2.0"
+arrow-schema = "55.2.0"

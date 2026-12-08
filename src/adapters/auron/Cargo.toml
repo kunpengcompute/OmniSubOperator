@@ -1,0 +1,9 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+# The two adapter crates are standalone packages: they are also consumed as path
+# dependencies from the Apache Auron workspace (feature `subop`), so they must not
+# rely on workspace inheritance of this file.
+
+[workspace]
+resolver = "2"
+members = ["omni-subop-sys", "omni-subop-auron"]

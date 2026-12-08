@@ -1,0 +1,552 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+//!
+//! Wall-clock comparison of arrow's own row decoder against the micro-operator
+//! path for string grouping keys.
+//!
+//! Both paths are timed end to end for the same work: building the row pointer
+//! table, decoding, and assembling the arrow arrays. The micro-operator's
+//! `SubOpSession::try_new` used to sit outside the timed loop, which flattered
+//! it (the real seam in `AggContext` builds a session for every batch).
+//!
+//! For every dataset the micro-operator path is additionally broken down into
+//! its stages, so a regression can be attributed without a profiler:
+//!
+//! * `null check only`  - the `isNullRun` callback, in 64 row runs
+//! * `classify only`    - the `getRun` callback, in 64 row runs
+//! * `scan pass only`   - the kernel's first pass (callbacks, slot array),
+//!                        stopped before the reservation
+//! * `kernel only`      - both kernel passes with a sink that does nothing:
+//!                        `full` minus this stage is the arrow sink's own cost
+//! * `arrow sink only`  - the sink's reserve / emit / finish sequence, driven
+//!                        by a plain loop instead of the kernel
+//! * `full`             - null check + classify + reserve + copy + offsets
+//!
+//! Run with:
+//!
+//! ```text
+//! cargo run --release --features arrow --example bench_agg_convert
+//! BENCH_ROWS=8192 cargo run --release --features arrow --example bench_agg_convert
+//! ```
+//!
+//! On Linux, `perf record` + `perf report` attribute the time to functions
+//! (`perf stat` is less useful here: several of its cache counters are not
+//! supported on the target machine):
+//!
+//! ```text
+//! perf record -e cycles -- target/release/examples/bench_agg_convert
+//! perf report --no-children --sort sym
+//! ```
+
+use std::ffi::c_void;
+use std::hint::black_box;
+use std::os::raw::{c_char, c_int};
+use std::sync::Arc;
+use std::time::Instant;
+
+use arrow_array::{ArrayRef, Int64Array, StringArray};
+use arrow_row::{RowConverter, Rows, SortField};
+use arrow_schema::DataType;
+
+use omni_subop_auron::{
+    row_format::ColType, sink::ArrowStringSink, Accessor, RowLayout, Sort, SubOpSession,
+};
+use omni_subop_sys::{
+    OmniSubOpExtractStringsArgs, OmniSubOpStringRef, OmniSubOpStringSink,
+    OMNI_SUBOP_ERR_SINK_UNSUPPORTED,
+};
+
+/// Rows per measurement batch; override with `BENCH_ROWS`.
+///
+/// The default keeps the numbers of the design doc comparable. A smaller batch
+/// is closer to what the `AggContext` seam sees: Auron bounds its batches by
+/// its batch size, which is far below 65536.
+fn batch_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("BENCH_ROWS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(65_536)
+    })
+}
+
+/// Timed repetitions (one warm-up run is done first).
+const ITERS: usize = 20;
+/// Rows per accessor callback, the same run size the kernel uses.
+const RUN: usize = 64;
+
+const ASCENDING: Sort = Sort {
+    descending: false,
+    nulls_first: true,
+};
+
+struct Dataset {
+    name: &'static str,
+    shape: &'static str,
+    values: Vec<Option<String>>,
+}
+
+/// Deterministic PRNG so runs are comparable.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[(self.next() >> 33) as usize % items.len()]
+    }
+}
+
+fn make(
+    rows: usize,
+    distinct: usize,
+    len: usize,
+    null_every: Option<usize>,
+) -> Vec<Option<String>> {
+    let pool: Vec<String> = (0..distinct)
+        .map(|i| {
+            (0..len)
+                .map(|k| {
+                    let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+                    alphabet[(i * 31 + k * 17) % alphabet.len()] as char
+                })
+                .collect()
+        })
+        .collect();
+    let mut rng = Lcg(0x5EED);
+    (0..rows)
+        .map(|r| {
+            if let Some(every) = null_every {
+                if every > 0 && r % every == 0 {
+                    return None;
+                }
+            }
+            Some(rng.pick(&pool).clone())
+        })
+        .collect()
+}
+
+fn string_array(values: &[Option<String>]) -> ArrayRef {
+    Arc::new(StringArray::from(
+        values
+            .iter()
+            .map(|value| value.as_deref())
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn datasets() -> Vec<Dataset> {
+    vec![
+        Dataset {
+            name: "zip5",
+            shape: "5B, 1000 distinct, no nulls",
+            values: make(batch_rows(), 1_000, 5, None),
+        },
+        Dataset {
+            name: "category",
+            shape: "11B, 20 distinct",
+            values: make(batch_rows(), 20, 11, None),
+        },
+        Dataset {
+            name: "channel_null",
+            shape: "6B, 8 distinct, every 4th row NULL",
+            values: make(batch_rows(), 8, 6, Some(4)),
+        },
+        Dataset {
+            name: "long40",
+            shape: "40B (mini blocks + 32B block), 256 distinct",
+            values: make(batch_rows(), 256, 40, None),
+        },
+        Dataset {
+            name: "long128",
+            shape: "128B, 64 distinct",
+            values: make(batch_rows(), 64, 128, None),
+        },
+    ]
+}
+
+/// Copies the encoded rows into one contiguous buffer and returns the row spans.
+///
+/// Auron keeps grouping keys in a `Vec<OwnedKey>` (SmallVec with inline storage
+/// for short keys), i.e. one allocation with good locality - not one allocation
+/// per row. Both decoders are measured against this layout.
+fn arena_of(rows: &Rows) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut arena = Vec::new();
+    let mut spans = Vec::with_capacity(rows.num_rows());
+    for row in rows.iter() {
+        let bytes = row.as_ref();
+        spans.push((arena.len(), arena.len() + bytes.len()));
+        arena.extend_from_slice(bytes);
+    }
+    (arena, spans)
+}
+
+/// Runs `f` `ITERS` times and returns the best (and median) wall time per call.
+fn measure(mut f: impl FnMut()) -> (f64, f64) {
+    f(); // warm-up
+    let mut samples = Vec::with_capacity(ITERS);
+    for _ in 0..ITERS {
+        let start = Instant::now();
+        f();
+        samples.push(start.elapsed().as_secs_f64());
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).expect("timing is never NaN"));
+    (samples[0], samples[samples.len() / 2])
+}
+
+fn report(label: &str, seconds: (f64, f64), rows: usize, bytes: u64) {
+    println!(
+        "  {label:<26} best {:8.2} us  median {:8.2} us  {:7.1} Mrow/s  {:8.1} MiB/s",
+        seconds.0 * 1e6,
+        seconds.1 * 1e6,
+        rows as f64 / seconds.0 / 1e6,
+        bytes as f64 / seconds.0 / (1024.0 * 1024.0)
+    );
+}
+
+/// Prints the relative speed of the micro-operator: arrow time / micro-op time.
+/// Below 1.0 means the micro-operator is the slower one.
+fn report_ratio(arrow: f64, micro: f64) {
+    println!(
+        "  -> micro-op speed relative to arrow: {:.2}x (arrow time / micro-op time; below 1.0 = slower)\n",
+        arrow / micro
+    );
+}
+
+fn measure_arrow(converter: &RowConverter, keys: &[&[u8]], bytes: u64) -> f64 {
+    let seconds = measure(|| {
+        let parser = converter.parser();
+        let decoded = converter
+            .convert_rows(keys.iter().map(|key| parser.parse(key)))
+            .expect("convert rows");
+        black_box(decoded);
+    });
+    report("arrow convert_rows", seconds, batch_rows(), bytes);
+    seconds.0
+}
+
+/// Decodes `columns` string columns of `keys` with one session and one kernel
+/// call per column, exactly like the `AggContext` seam does.
+fn convert_all(keys: &[&[u8]], columns: usize) -> Vec<ArrayRef> {
+    let layout = RowLayout::new(vec![ColType::Var; columns], ASCENDING);
+    let session = SubOpSession::try_new(&layout, keys).expect("applicable");
+    (0..columns)
+        .map(|col| session.convert_column(col, &DataType::Utf8).expect("convert column"))
+        .collect()
+}
+
+/// Stage timings of the micro-operator for string column `col` of `layout`.
+///
+/// Column 0 is the cheapest one: locating column `c` means walking columns
+/// `0..c` of every row first, so later columns cost more.
+fn breakdown(layout: &RowLayout, keys: &[&[u8]], col: usize) {
+    let stage = |name: &str| format!("micro-op {name} [col {col}]");
+    let mut pointers: Vec<*const c_char> = Vec::with_capacity(keys.len());
+    let mut indices: Vec<c_int> = Vec::with_capacity(keys.len());
+    for (index, key) in keys.iter().enumerate() {
+        pointers.push(key.as_ptr() as *const c_char);
+        indices.push(index as c_int);
+    }
+    let mut accessor = Accessor::new(layout);
+    let callbacks = accessor.as_c();
+    let is_null_run = callbacks.isNullRun.expect("accessor provides isNullRun");
+    let get_run = callbacks.getRun.expect("accessor provides getRun");
+
+    let mut nulls = vec![0u8; keys.len()];
+    let seconds = measure(|| {
+        // `isNullRun` writes its results parallel to the rows of the call, i.e.
+        // to the first `rows.len()` entries it is given, so every run gets the
+        // slice of the mask that belongs to it (the kernel uses one scratch
+        // buffer per run instead).
+        for (chunk, (rows, indices)) in pointers.chunks(RUN).zip(indices.chunks(RUN)).enumerate() {
+            let nulls_out = unsafe { nulls.as_mut_ptr().add(chunk * RUN) };
+            let status = unsafe {
+                is_null_run(
+                    callbacks.ctx,
+                    rows.as_ptr(),
+                    indices.as_ptr(),
+                    rows.len() as c_int,
+                    col as c_int,
+                    nulls_out,
+                )
+            };
+            assert!(status == 0, "null check failed in run {chunk}");
+        }
+    });
+    report(&stage("null check only"), seconds, batch_rows(), 0);
+
+    // The kernel hands `getRun` only the rows the null check kept, so the
+    // classification is measured on the same subset.
+    let live: Vec<usize> = (0..keys.len()).filter(|&k| nulls[k] == 0).collect();
+    let live_pointers: Vec<*const c_char> = live.iter().map(|&k| pointers[k]).collect();
+    let live_indices: Vec<c_int> = live.iter().map(|&k| k as c_int).collect();
+
+    let mut slots: Vec<OmniSubOpStringRef> = Vec::with_capacity(keys.len());
+    for _ in 0..keys.len() {
+        // SAFETY: all fields accept the zero bit pattern.
+        slots.push(unsafe { std::mem::zeroed() });
+    }
+    let seconds = measure(|| {
+        for (rows, indices) in live_pointers.chunks(RUN).zip(live_indices.chunks(RUN)) {
+            let kind = unsafe {
+                get_run(
+                    callbacks.ctx,
+                    rows.as_ptr(),
+                    indices.as_ptr(),
+                    rows.len() as c_int,
+                    col as c_int,
+                    slots.as_mut_ptr(),
+                )
+            };
+            if kind < 0 {
+                // Outside the timed loop: name the first row the callback rejected.
+                let get = callbacks.get.expect("accessor provides get");
+                for (row, index) in rows.iter().zip(indices) {
+                    let mut slot: OmniSubOpStringRef = unsafe { std::mem::zeroed() };
+                    let single = unsafe { get(callbacks.ctx, *row, col as c_int, &mut slot) };
+                    if single < 0 {
+                        panic!("classification failed at row {index} although its null flag is {}", nulls[*index as usize]);
+                    }
+                }
+                panic!("classification failed in a run of {} rows although every row passes on its own", rows.len());
+            }
+            black_box(kind);
+        }
+    });
+    report(&stage("classify only"), seconds, live.len(), 0);
+
+    // Scan pass only: the kernel stops right after pass 1 when the sink refuses
+    // the reservation (OMNI_SUBOP_ERR_SINK_UNSUPPORTED), so no byte is copied.
+    let sink = OmniSubOpStringSink {
+        ctx: std::ptr::null_mut(),
+        fillNotNull: None,
+        setNull: Some(noop_set_null),
+        reserve: Some(refuse_reserve),
+        emitInline: None,
+        emitOutOfLine: None,
+        setNullRun: Some(noop_set_null_run),
+        emitInlineRun: None,
+        emitOutOfLineRun: None,
+    };
+    let mut args: OmniSubOpExtractStringsArgs = unsafe { std::mem::zeroed() };
+    args.rows = pointers.as_ptr();
+    args.numRows = keys.len() as c_int;
+    args.offset = col as c_int;
+    args.hasNulls = 0;
+    args.accessor = callbacks;
+    args.sink = sink;
+    // `as_c` borrows the accessor through its address; the kernel is called
+    // while the local `accessor` is alive.
+    let (status, _counters) = omni_subop_auron::extract_strings_batch(&args);
+    assert_eq!(
+        status,
+        OMNI_SUBOP_ERR_SINK_UNSUPPORTED as i32,
+        "the scan-only sink must stop the kernel at the reservation"
+    );
+    let seconds = measure(|| {
+        let (status, _counters) = omni_subop_auron::extract_strings_batch(&args);
+        black_box(status);
+    });
+    report(&stage("scan pass only"), seconds, batch_rows(), 0);
+
+    // Both kernel passes with a sink that does nothing: the reservation hands
+    // out a buffer nothing is read from, and the emit callbacks are empty.
+    let mut scratch: Box<Vec<u8>> = Box::new(Vec::new());
+    *scratch = vec![0u8; keys.iter().map(|key| key.len()).sum::<usize>() + 64];
+    let ctx: *mut c_void = &mut *scratch as *mut Vec<u8> as *mut c_void;
+    args.sink = OmniSubOpStringSink {
+        ctx,
+        fillNotNull: None,
+        setNull: Some(noop_set_null),
+        reserve: Some(scratch_reserve),
+        emitInline: None,
+        emitOutOfLine: Some(noop_emit_out_of_line),
+        setNullRun: Some(noop_set_null_run),
+        emitInlineRun: None,
+        emitOutOfLineRun: Some(noop_emit_out_of_line_run),
+    };
+    let seconds = measure(|| {
+        let (status, _counters) = omni_subop_auron::extract_strings_batch(&args);
+        black_box(status);
+    });
+    report(&stage("kernel only"), seconds, batch_rows(), 0);
+
+    // The arrow sink on its own: reserve, one emitOutOfLineRun per 64 rows and
+    // finish, which is the sequence the kernel drives it with.
+    let live_sizes: Vec<u32> = live
+        .iter()
+        .map(|&k| slots[k].size)
+        .collect();
+    let total: u64 = live_sizes.iter().map(|&size| u64::from(size)).sum();
+    let seconds = measure(|| {
+        let mut sink = ArrowStringSink::new(keys.len(), &DataType::Utf8).expect("utf8 sink");
+        let callbacks = sink.as_c();
+        let reserve = callbacks.reserve.expect("sink provides reserve");
+        let emit_run = callbacks.emitOutOfLineRun.expect("sink provides emitOutOfLineRun");
+        let dst = unsafe { reserve(callbacks.ctx, total) };
+        for (run, index) in live_sizes.chunks(RUN).zip(live_indices.chunks(RUN)) {
+            unsafe {
+                emit_run(
+                    callbacks.ctx,
+                    index[0],
+                    dst,
+                    run.as_ptr(),
+                    run.len() as c_int,
+                )
+            };
+        }
+        let array = sink.finish(&DataType::Utf8).expect("finish");
+        black_box(array);
+    });
+    report(&stage("arrow sink only"), seconds, batch_rows(), 0);
+}
+
+unsafe extern "C" fn noop_set_null(_ctx: *mut c_void, _index: c_int) {}
+
+unsafe extern "C" fn noop_set_null_run(_ctx: *mut c_void, _first_index: c_int, _num_rows: c_int) {}
+
+unsafe extern "C" fn refuse_reserve(_ctx: *mut c_void, _total_bytes: u64) -> *mut c_char {
+    std::ptr::null_mut()
+}
+
+/// Returns the scratch buffer behind `ctx`; sized once, before the timing.
+unsafe extern "C" fn scratch_reserve(ctx: *mut c_void, _total_bytes: u64) -> *mut c_char {
+    let scratch = unsafe { &mut *(ctx as *mut Vec<u8>) };
+    scratch.as_mut_ptr() as *mut c_char
+}
+
+unsafe extern "C" fn noop_emit_out_of_line(
+    _ctx: *mut c_void,
+    _index: c_int,
+    _dst: *const c_char,
+    _size: u32,
+) {
+}
+
+unsafe extern "C" fn noop_emit_out_of_line_run(
+    _ctx: *mut c_void,
+    _first_index: c_int,
+    _first_dst: *const c_char,
+    _sizes: *const u32,
+    _num_rows: c_int,
+) {
+}
+
+/// One all-string schema: arrow decodes every column, the micro-operator
+/// decodes every column.
+fn all_string_dataset(name: &str, shape: &str, columns: &[Vec<Option<String>>], bytes: u64) {
+    println!("{name}  ({shape}, {} rows, {:.1} MiB decoded)", batch_rows(), bytes as f64 / (1024.0 * 1024.0));
+
+    let arrays: Vec<ArrayRef> = columns.iter().map(|c| string_array(c)).collect();
+    let converter = RowConverter::new(
+        (0..columns.len())
+            .map(|_| SortField::new(DataType::Utf8))
+            .collect(),
+    )
+    .expect("row converter");
+    let rows = converter
+        .convert_columns(&arrays)
+        .expect("convert columns");
+    let (arena, spans) = arena_of(&rows);
+    let keys: Vec<&[u8]> = spans
+        .iter()
+        .map(|(start, end)| &arena[*start..*end])
+        .collect();
+
+    let arrow = measure_arrow(&converter, &keys, bytes);
+    let micro = measure(|| {
+        let decoded = convert_all(&keys, columns.len());
+        black_box(decoded);
+    });
+    report("micro-op full", micro, batch_rows(), bytes);
+    report_ratio(arrow, micro.0);
+
+    let layout = RowLayout::new(vec![ColType::Var; columns.len()], ASCENDING);
+    for col in 0..columns.len() {
+        breakdown(&layout, &keys, col);
+    }
+}
+
+fn mixed_dataset() {
+    println!("mixed_zip5_int64  (string 5B + int64, {} rows)", batch_rows());
+    let strings = string_array(&make(batch_rows(), 1_000, 5, None));
+    let numbers: ArrayRef = Arc::new(Int64Array::from(
+        (0..batch_rows() as i64)
+            .map(|value| Some(value % 9_973))
+            .collect::<Vec<_>>(),
+    ));
+    let converter = RowConverter::new(vec![
+        SortField::new(DataType::Utf8),
+        SortField::new(DataType::Int64),
+    ])
+    .expect("row converter");
+    let rows = converter
+        .convert_columns(&[strings, numbers])
+        .expect("convert columns");
+    let (arena, spans) = arena_of(&rows);
+    let keys: Vec<&[u8]> = spans
+        .iter()
+        .map(|(start, end)| &arena[*start..*end])
+        .collect();
+
+    // Arrow decodes both columns here; the micro-operator decodes the string
+    // column and skips the int64 one, so this is not a like for like comparison.
+    let arrow = measure_arrow(&converter, &keys, 0);
+    let layout = RowLayout::new(vec![ColType::Var, ColType::Fixed { width: 8 }], ASCENDING);
+    let micro = measure(|| {
+        let session = SubOpSession::try_new(&layout, &keys).expect("applicable");
+        let decoded = session
+            .convert_column(0, &DataType::Utf8)
+            .expect("convert column");
+        black_box(decoded);
+    });
+    report("micro-op (string col)", micro, batch_rows(), 0);
+    println!(
+        "  -> micro-op speed relative to arrow: {:.2}x (string column only; the int64 column still needs a decoder)\n",
+        arrow / micro.0
+    );
+}
+
+fn main() {
+    println!(
+        "rows per batch: {}, iterations: {ITERS}, reference: RowConverter::convert_rows\n", batch_rows()
+    );
+
+    for dataset in datasets() {
+        let bytes: u64 = dataset
+            .values
+            .iter()
+            .map(|value| value.as_ref().map_or(0, |value| value.len() as u64))
+            .sum();
+        all_string_dataset(dataset.name, dataset.shape, &[dataset.values], bytes);
+    }
+
+    // Three string columns: the micro-operator is called once per column and
+    // every call walks the preceding columns again.
+    let first = make(batch_rows(), 1_000, 5, None);
+    let second = make(batch_rows(), 20, 11, None);
+    let third = make(batch_rows(), 8, 6, Some(4));
+    let bytes: u64 = [&first, &second, &third]
+        .iter()
+        .map(|column| {
+            column
+                .iter()
+                .map(|value| value.as_ref().map_or(0, |value| value.len() as u64))
+                .sum::<u64>()
+        })
+        .sum();
+    all_string_dataset(
+        "three_string_cols",
+        "5B + 11B + 6B (every 4th row NULL)",
+        &[first, second, third],
+        bytes,
+    );
+
+    mixed_dataset();
+}

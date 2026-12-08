@@ -55,6 +55,17 @@ constexpr int32_t kAccessorRunSize = 64;
 /* Consecutive same-kind rows per sink run callback. */
 constexpr int32_t kSinkRunSize = 64;
 
+/* arrow-row variable-length block layout, as produced by arrow-rs and decoded
+ * by the Auron adapter: up to kMiniBlockCount mini blocks of kMiniBlockSize
+ * bytes, then blocks of kBlockSize bytes. Every block is followed by one token
+ * byte: kBlockContinuation means "another block follows", any other value is
+ * the number of valid bytes in that block. Descending sort options store the
+ * whole payload bit-inverted. */
+constexpr int32_t kMiniBlockCount = 4;
+constexpr uint32_t kMiniBlockSize = 8;
+constexpr uint32_t kBlockSize = 32;
+constexpr uint8_t kBlockContinuation = 0xFF;
+
 #if defined(__GNUC__) || defined(__clang__)
 #define OMNI_SUBOP_PREFETCH(ptr) __builtin_prefetch((ptr), 0, 1)
 #else
@@ -129,6 +140,131 @@ inline void CopyStringBytes(char *dst, const char *src, uint32_t size)
     }
 }
 
+/* Number of valid bytes carried by one block, given its token byte. The sort
+ * order is a template parameter: it is the same for every row of a batch, so
+ * the per-block code carries no branch for it. */
+template <bool kDescending>
+inline uint32_t BlockValidBytes(uint8_t token)
+{
+    if constexpr (kDescending) {
+        return static_cast<uint32_t>(static_cast<uint8_t>(~token));
+    } else {
+        return static_cast<uint32_t>(token);
+    }
+}
+
+/* Copies `size` bytes, undoing the arrow-row descending bit inversion when
+ * needed. The inverted path is a plain byte loop: it vectorizes, and keeping it
+ * separate leaves the ascending path on the fixed-width copy fast path. */
+template <bool kDescending>
+inline void CopyAndMaybeInvert(
+    char *dst,
+    const uint8_t *src,
+    uint32_t size)
+{
+    if constexpr (kDescending) {
+        for (uint32_t i = 0; i < size; ++i) {
+            dst[i] = static_cast<char>(static_cast<uint8_t>(~src[i]));
+        }
+    } else {
+        CopyStringBytes(dst, reinterpret_cast<const char *>(src), size);
+    }
+}
+
+/*
+ * Decodes one arrow-row blocked variable-length payload into `dst`.
+ *
+ * `src` points at the first block byte; the value sentinel (NULL / empty /
+ * non-empty) has already been consumed by the engine adapter, so the payload is
+ * exactly `storageSize` bytes of block data and token bytes. At most
+ * `maxDecodedBytes` bytes are written, which is the caller's per-row size and
+ * therefore the guarantee that a malformed payload cannot overrun the reserved
+ * output buffer.
+ *
+ * Returns the number of decoded bytes, or a negative value when the block chain
+ * is truncated, runs past `storageSize`, carries an out-of-range token, or
+ * would write more than `maxDecodedBytes` bytes.
+ */
+template <bool kDescending>
+inline int32_t BlockedCopyImpl(
+    char *dst,
+    const char *src,
+    uint32_t storageSize,
+    uint32_t maxDecodedBytes)
+{
+    if (dst == nullptr || src == nullptr) {
+        return -1;
+    }
+    const uint8_t *s = reinterpret_cast<const uint8_t *>(src);
+    constexpr uint8_t kContinuation = kDescending
+        ? static_cast<uint8_t>(~kBlockContinuation)
+        : kBlockContinuation;
+
+    uint32_t pos = 0;
+    uint32_t written = 0;
+
+    /* One mini block: kMiniBlockSize data bytes plus one token. */
+    for (int32_t block = 0; block < kMiniBlockCount; ++block) {
+        if (storageSize < kMiniBlockSize + 1 ||
+            pos > storageSize - (kMiniBlockSize + 1)) {
+            return -1;
+        }
+        const uint8_t token = s[pos + kMiniBlockSize];
+        if (token != kContinuation) {
+            const uint32_t valid = BlockValidBytes<kDescending>(token);
+            if (valid > kMiniBlockSize || valid > maxDecodedBytes - written) {
+                return -1;
+            }
+            CopyAndMaybeInvert<kDescending>(dst + written, s + pos, valid);
+            return static_cast<int32_t>(written + valid);
+        }
+        if (kMiniBlockSize > maxDecodedBytes - written) {
+            return -1;
+        }
+        CopyAndMaybeInvert<kDescending>(
+            dst + written, s + pos, kMiniBlockSize);
+        written += kMiniBlockSize;
+        pos += kMiniBlockSize + 1;
+    }
+
+    /* Full blocks: kBlockSize data bytes plus one token. */
+    for (;;) {
+        if (storageSize < kBlockSize + 1 ||
+            pos > storageSize - (kBlockSize + 1)) {
+            return -1;
+        }
+        const uint8_t token = s[pos + kBlockSize];
+        if (token != kContinuation) {
+            const uint32_t valid = BlockValidBytes<kDescending>(token);
+            if (valid > kBlockSize || valid > maxDecodedBytes - written) {
+                return -1;
+            }
+            CopyAndMaybeInvert<kDescending>(dst + written, s + pos, valid);
+            return static_cast<int32_t>(written + valid);
+        }
+        if (kBlockSize > maxDecodedBytes - written) {
+            return -1;
+        }
+        CopyAndMaybeInvert<kDescending>(dst + written, s + pos, kBlockSize);
+        written += kBlockSize;
+        pos += kBlockSize + 1;
+    }
+}
+
+/* See `BlockedCopyImpl`. `descending` says whether the payloads of this batch
+ * are bit-inverted (OMNI_SUBOP_FLAG_BLOCKED_DESCENDING). */
+inline int32_t BlockedCopy(
+    char *dst,
+    const char *src,
+    uint32_t storageSize,
+    uint32_t maxDecodedBytes,
+    bool descending)
+{
+    return descending
+        ? BlockedCopyImpl<true>(dst, src, storageSize, maxDecodedBytes)
+        : BlockedCopyImpl<false>(dst, src, storageSize, maxDecodedBytes);
+}
+
 inline const char *ResolveRow(
     const OmniSubOpExtractStringsArgs &args,
     int32_t index)
@@ -149,6 +285,7 @@ inline int32_t ClassifySlot(
     uint32_t &inlineRows,
     uint32_t &contiguousRows,
     uint32_t &multiPieceRows,
+    uint32_t &blockedRows,
     uint64_t &totalBytes)
 {
     const int32_t kind = ref.kind;
@@ -160,12 +297,18 @@ inline int32_t ClassifySlot(
         return OMNI_SUBOP_OK;
     }
     if (kind == OMNI_SUBOP_STRING_CONTIGUOUS ||
-        kind == OMNI_SUBOP_STRING_MULTI_PIECE) {
+        kind == OMNI_SUBOP_STRING_MULTI_PIECE ||
+        kind == OMNI_SUBOP_STRING_BLOCKED) {
         if (kind == OMNI_SUBOP_STRING_MULTI_PIECE) {
             if (accessor.readMultiPiece == nullptr) {
                 return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
             }
             ++multiPieceRows;
+        } else if (kind == OMNI_SUBOP_STRING_BLOCKED) {
+            if (ref.data == nullptr) {
+                return OMNI_SUBOP_ERR_ACCESSOR;
+            }
+            ++blockedRows;
         } else {
             ++contiguousRows;
         }
@@ -234,86 +377,149 @@ inline int32_t ExtractStringsBatch(
     uint32_t inlineRows = 0;
     uint32_t contiguousRows = 0;
     uint32_t multiPieceRows = 0;
+    uint32_t blockedRows = 0;
 
-    /* Pass 1: resolve rows, apply null semantics, classify strings. */
-    const char *runRows[kAccessorRunSize];
-    int32_t runIndex[kAccessorRunSize];
-    int32_t runCount = 0;
+    const bool blockedDescending =
+        (args->flags & OMNI_SUBOP_FLAG_BLOCKED_DESCENDING) != 0;
+    /* v5 accessor-side null detection takes precedence over the row flag byte;
+     * engines that report nulls as a row flag keep working unchanged. */
+    const bool accessorNulls =
+        accessor.isNull != nullptr || accessor.isNullRun != nullptr;
 
-    auto flushRun = [&]() -> int32_t {
-        if (runCount == 0) {
-            return OMNI_SUBOP_OK;
+    /* Pass 1: resolve rows, apply null semantics, classify strings.
+     *
+     * One chunk of kAccessorRunSize rows at a time: resolve the row pointers,
+     * drop the nulls, then hand the survivors of the chunk to a single getRun
+     * call (or to get() row by row) and classify the slots it wrote. The
+     * survivors stay in the chunk arrays: nothing is copied into a second
+     * buffer on the way to the accessor. */
+    const char *chunkRows[kAccessorRunSize];
+    int32_t chunkIndex[kAccessorRunSize];
+    uint8_t chunkNulls[kAccessorRunSize];
+
+    for (int32_t base = 0; base < numRows; base += kAccessorRunSize) {
+        const int32_t chunkCount =
+            (numRows - base < kAccessorRunSize) ? (numRows - base) : kAccessorRunSize;
+
+        const int32_t prefetchBase = base + kPrefetchDistance;
+        if (prefetchBase < numRows) {
+            const int32_t prefetchEnd =
+                (numRows - prefetchBase < chunkCount) ? numRows : prefetchBase + chunkCount;
+            for (int32_t p = prefetchBase; p < prefetchEnd; ++p) {
+                const char *const prefetchRow = ResolveRow(*args, p);
+                if (prefetchRow != nullptr) {
+                    OMNI_SUBOP_PREFETCH(prefetchRow);
+                }
+            }
         }
+
+        int32_t live = 0;
+        for (int32_t k = 0; k < chunkCount; ++k) {
+            const int32_t i = base + k;
+            const char *const row = ResolveRow(*args, i);
+            if (row == nullptr) {
+                slots[i] = {nullptr, 0, 0, kSlotNull, 0};
+                ++nullRows;
+                continue;
+            }
+            chunkRows[live] = row;
+            chunkIndex[live] = i;
+            ++live;
+        }
+        if (live == 0) {
+            continue;
+        }
+
+        /* Marks result rows [from, live) that the predicate reports as null,
+         * and compacts the rest towards the front. Rows before `from` are
+         * known to be non-null and are left where they are. */
+        const auto compactNulls = [&](int32_t from, const auto &isNull) -> int32_t {
+            int32_t first = from;
+            while (first < live && !isNull(first)) {
+                ++first;
+            }
+            if (first == live) {
+                return live;
+            }
+            int32_t kept = first;
+            for (int32_t k = first; k < live; ++k) {
+                if (isNull(k)) {
+                    slots[chunkIndex[k]] = {nullptr, 0, 0, kSlotNull, 0};
+                    ++nullRows;
+                } else {
+                    chunkRows[kept] = chunkRows[k];
+                    chunkIndex[kept] = chunkIndex[k];
+                    ++kept;
+                }
+            }
+            return kept;
+        };
+
+        if (accessorNulls) {
+            if (accessor.isNullRun != nullptr) {
+                if (accessor.isNullRun(
+                            accessor.ctx,
+                            chunkRows,
+                            chunkIndex,
+                            live,
+                            args->offset,
+                            chunkNulls) != 0) {
+                    return OMNI_SUBOP_ERR_ACCESSOR;
+                }
+            } else {
+                for (int32_t k = 0; k < live; ++k) {
+                    const int32_t isNull =
+                        accessor.isNull(accessor.ctx, chunkRows[k], args->offset);
+                    if (isNull < 0) {
+                        return OMNI_SUBOP_ERR_ACCESSOR;
+                    }
+                    chunkNulls[k] = (isNull != 0) ? 1 : 0;
+                }
+            }
+            live = compactNulls(0, [&](int32_t k) { return chunkNulls[k] != 0; });
+        } else if (hasNulls) {
+            live = compactNulls(0, [&](int32_t k) {
+                return (chunkRows[k][args->nullByte] & nullMask) != 0;
+            });
+        }
+        if (live == 0) {
+            continue;
+        }
+
         if (accessor.getRun != nullptr) {
             if (accessor.getRun(
                         accessor.ctx,
-                        runRows,
-                        runIndex,
-                        runCount,
+                        chunkRows,
+                        chunkIndex,
+                        live,
                         args->offset,
                         slots) != 0) {
                 return OMNI_SUBOP_ERR_ACCESSOR;
             }
         } else {
-            for (int32_t k = 0; k < runCount; ++k) {
-                const int32_t idx = runIndex[k];
+            for (int32_t k = 0; k < live; ++k) {
+                const int32_t idx = chunkIndex[k];
                 const OmniSubOpStringKind kind =
-                    accessor.get(accessor.ctx, runRows[k], args->offset, &slots[idx]);
+                    accessor.get(accessor.ctx, chunkRows[k], args->offset, &slots[idx]);
                 if (kind < 0) {
                     return OMNI_SUBOP_ERR_ACCESSOR;
                 }
                 slots[idx].kind = kind;
             }
         }
-        for (int32_t k = 0; k < runCount; ++k) {
+        for (int32_t k = 0; k < live; ++k) {
             const int32_t rc = ClassifySlot(
                 accessor,
                 sink,
-                slots[runIndex[k]],
+                slots[chunkIndex[k]],
                 inlineRows,
                 contiguousRows,
                 multiPieceRows,
+                blockedRows,
                 totalBytes);
             if (rc != OMNI_SUBOP_OK) {
                 return rc;
             }
-        }
-        runCount = 0;
-        return OMNI_SUBOP_OK;
-    };
-
-    for (int32_t i = 0; i < numRows; ++i) {
-        const char *const row = ResolveRow(*args, i);
-
-        const int32_t prefetchIndex = i + kPrefetchDistance;
-        if (prefetchIndex < numRows) {
-            const char *const prefetchRow = ResolveRow(*args, prefetchIndex);
-            if (prefetchRow != nullptr) {
-                OMNI_SUBOP_PREFETCH(prefetchRow);
-            }
-        }
-
-        if (row == nullptr ||
-            (hasNulls && ((row[args->nullByte] & nullMask) != 0))) {
-            slots[i] = {nullptr, 0, 0, kSlotNull, 0};
-            ++nullRows;
-            continue;
-        }
-
-        runRows[runCount] = row;
-        runIndex[runCount] = i;
-        ++runCount;
-        if (runCount == kAccessorRunSize) {
-            const int32_t rc = flushRun();
-            if (rc != OMNI_SUBOP_OK) {
-                return rc;
-            }
-        }
-    }
-    {
-        const int32_t rc = flushRun();
-        if (rc != OMNI_SUBOP_OK) {
-            return rc;
         }
     }
 
@@ -385,19 +591,22 @@ inline int32_t ExtractStringsBatch(
             continue;
         }
 
-        /* Out-of-line strings (contiguous or multi-piece). The bytes of
-         * consecutive rows are appended sequentially to the reserved buffer,
-         * so the whole run is emitted with a single call (firstDst plus the
-         * per-row sizes). */
+        /* Out-of-line strings (contiguous, multi-piece or blocked). The bytes of
+         * consecutive rows are appended sequentially to the reserved buffer, so
+         * the whole run is emitted with a single call (firstDst plus the
+         * per-row sizes) - blocked payloads are decoded straight into that
+         * buffer, which is what removes the per-row accessor round trip. */
         if (kind == OMNI_SUBOP_STRING_CONTIGUOUS ||
-            kind == OMNI_SUBOP_STRING_MULTI_PIECE) {
+            kind == OMNI_SUBOP_STRING_MULTI_PIECE ||
+            kind == OMNI_SUBOP_STRING_BLOCKED) {
             uint32_t runSizes[kSinkRunSize];
             const char *const firstDst = dst;
             int32_t run = 0;
             while (i + run < numRows && run < kSinkRunSize) {
                 const OmniSubOpStringRef &slot = slots[i + run];
                 if (slot.kind != OMNI_SUBOP_STRING_CONTIGUOUS &&
-                    slot.kind != OMNI_SUBOP_STRING_MULTI_PIECE) {
+                    slot.kind != OMNI_SUBOP_STRING_MULTI_PIECE &&
+                    slot.kind != OMNI_SUBOP_STRING_BLOCKED) {
                     break;
                 }
                 if (slot.kind == OMNI_SUBOP_STRING_MULTI_PIECE) {
@@ -411,6 +620,17 @@ inline int32_t ExtractStringsBatch(
                         accessor.readMultiPiece(accessor.ctx, &ref, dst);
                     if (rc != 0) {
                         return OMNI_SUBOP_ERR_READ_FAILED;
+                    }
+                } else if (slot.kind == OMNI_SUBOP_STRING_BLOCKED) {
+                    const int32_t decoded = BlockedCopy(
+                            dst,
+                            slot.data,
+                            slot.storageSize,
+                            slot.size,
+                            blockedDescending);
+                    if (decoded < 0 ||
+                        static_cast<uint32_t>(decoded) != slot.size) {
+                        return OMNI_SUBOP_ERR_ACCESSOR;
                     }
                 } else {
                     CopyStringBytes(dst, slot.data, slot.size);
@@ -445,6 +665,7 @@ inline int32_t ExtractStringsBatch(
         result->inlineRows = inlineRows;
         result->contiguousRows = contiguousRows;
         result->multiPieceRows = multiPieceRows;
+        result->blockedRows = blockedRows;
     }
     return OMNI_SUBOP_OK;
 }

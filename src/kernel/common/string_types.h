@@ -32,6 +32,15 @@ typedef enum OmniSubOpStringKind {
      * multi-piece velox StringView); the engine adapter must implement
      * readMultiPiece to stream it into a contiguous destination. */
     OMNI_SUBOP_STRING_MULTI_PIECE = 2,
+    /* v5: `data` points at the block-encoded payload of an arrow-row
+     * variable-length value: `storageSize` bytes of `8+1` / `32+1` byte blocks
+     * (data bytes followed by a length/continuation token), and `size` is the
+     * decoded length. The core decodes the blocks while copying, so the sink
+     * still sees the bytes already packed in the reserved buffer. Adapters
+     * report bit-inverted payloads through OMNI_SUBOP_FLAG_BLOCKED_DESCENDING.
+     * The leading value sentinel (NULL/empty/non-empty) belongs to the adapter
+     * and is not part of `data`. */
+    OMNI_SUBOP_STRING_BLOCKED = 3,
     OMNI_SUBOP_STRING_INVALID = -1,
 } OmniSubOpStringKind;
 
@@ -88,6 +97,26 @@ typedef struct OmniSubOpStringAccessor {
             int32_t numRows,
             int32_t offset,
             OmniSubOpStringRef *out);
+    /* v5: optional. Reports whether `row` holds a NULL string: 1 = null,
+     * 0 = not null, negative = error. When non-NULL the core ignores
+     * nullByte/nullMask/hasNulls and asks this callback instead - for engines
+     * whose NULL encoding is not a row flag byte (e.g. an arrow-row null
+     * sentinel). NULL row pointers are still handled by the core itself.
+     * No output is written for a null row, so no ref needs to be provided. */
+    int32_t (*isNull)(void *ctx, const char *row, int32_t offset);
+    /* v5: optional. Batch form of isNull for rows the core already resolved
+     * (entries are never NULL): writes `nullsOut[k] = 1` when row k is NULL and
+     * 0 otherwise. Returns 0 on success, negative on error. Unlike getRun the
+     * results are **parallel to `rows`**, not scattered: `indices` only carries
+     * the rows' result slot indexes for accessors that want to log them.
+     * Implementations must keep the per-row logic identical to isNull(). */
+    int32_t (*isNullRun)(
+            void *ctx,
+            const char *const *rows,
+            const int32_t *indices,
+            int32_t numRows,
+            int32_t offset,
+            uint8_t *nullsOut);
 } OmniSubOpStringAccessor;
 
 /*
