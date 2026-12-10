@@ -52,13 +52,18 @@
 
 #include "kernel/common/sort/merge_sort.h"
 
+#include <type_traits>
 #include <vector>
 
 namespace omni {
 namespace subop {
 namespace sort {
 
-/* Adapter context wrapping a vector of SpillMergeStream-like objects. */
+/* Adapter context wrapping a vector of merge streams.
+ *
+ * MergeStream may be a value type (standalone tests: MockMergeStream) or a
+ * pointer type (the engine wiring: std::vector<SpillMergeStream *>). The
+ * callbacks dispatch with if constexpr so both shapes compile. */
 template <typename MergeStream>
 struct MergeSortCtx {
     /* Engine-owned streams; referenced so that advancement stays visible to
@@ -68,13 +73,21 @@ struct MergeSortCtx {
     static int32_t HasDataCb(void *ctx, int32_t i)
     {
         auto *c = static_cast<MergeSortCtx<MergeStream> *>(ctx);
-        return c->streams[i].HasData() ? 1 : 0;
+        if constexpr (std::is_pointer_v<MergeStream>) {
+            return c->streams[i]->HasData() ? 1 : 0;
+        } else {
+            return c->streams[i].HasData() ? 1 : 0;
+        }
     }
 
     static int32_t CompareCb(void *ctx, int32_t i, int32_t j)
     {
         auto *c = static_cast<MergeSortCtx<MergeStream> *>(ctx);
-        return c->streams[i].CompareTo(c->streams[j]);
+        if constexpr (std::is_pointer_v<MergeStream>) {
+            return c->streams[i]->CompareTo(*c->streams[j]);
+        } else {
+            return c->streams[i].CompareTo(c->streams[j]);
+        }
     }
 };
 
@@ -141,17 +154,24 @@ inline int32_t MergeSortNext(
 /*
  * Advances the winning stream past the element just returned by Next().
  *
- * This mirrors Omni's SpillMergeStream::Pop() (SpillMerger::Pop() calls it
- * after each consumed row/batch). It must be called before the next Next(),
- * otherwise the tree keeps selecting the same element. Advancement is not a
- * kernel callback: it can read the next spill batch and fail, which is engine
- * I/O that the engine-free kernel must not perform.
+ * Mirrors Omni's SpillMergeStream::Pop() (SpillMerger::Pop() calls it after
+ * each consumed row). It must be called before the next Next(), otherwise the
+ * tree keeps selecting the same element. Advancement is not a kernel callback:
+ * it can read the next spill batch and fail, which is engine I/O that the
+ * engine-free kernel must not perform. The engine wiring advances through its
+ * own SpillMerger::Pop() path instead; this helper exists for standalone
+ * consumption (value types use their own Advance(); the engine's pointer
+ * types use Pop()).
  */
 template <typename MergeStream>
 inline void MergeSortAdvance(
     MergeSortHandle<MergeStream> *handle, int32_t streamIdx)
 {
-    handle->ctx->streams[streamIdx].Advance();
+    if constexpr (std::is_pointer_v<MergeStream>) {
+        handle->ctx->streams[streamIdx]->Pop();
+    } else {
+        handle->ctx->streams[streamIdx].Advance();
+    }
 }
 
 /* Releases the kernel tree, the adapter context and the handle. */
