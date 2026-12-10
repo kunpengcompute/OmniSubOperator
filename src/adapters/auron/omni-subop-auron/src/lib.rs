@@ -11,6 +11,12 @@
 //! * [`sink`] (feature `arrow`) - the other direction: writes the kernel's
 //!   output into arrow builders.
 //!
+//! The callbacks also exist in C++ ([`cxx`]): `omni_subop_auron_extract_strings`
+//! is compiled together with the kernel and decodes every string column of a
+//! batch in one call from Rust, which is the path the seam uses
+//! (`SubOpSession::convert_columns`). The Rust callbacks above are kept as the
+//! reference implementation.
+//!
 //! What is *not* here on purpose: the seam itself. `AggContext` lives in the
 //! Auron repository and only calls
 //! [`applicable`] + [`accessor::Accessor`] when the `subop` cargo feature is on,
@@ -21,6 +27,8 @@ pub mod row_format;
 
 // arrow glue: building the output array (sink) and driving one column end to end
 // (session). Inside Auron these resolve through its own arrow-rs pin.
+#[cfg(feature = "arrow")]
+pub mod cxx;
 #[cfg(feature = "arrow")]
 pub mod session;
 #[cfg(feature = "arrow")]

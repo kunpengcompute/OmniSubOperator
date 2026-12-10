@@ -1,10 +1,11 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 //! Raw FFI surface of the OmniSubOperator micro-operator library.
 //!
-//! Everything here is generated from `src/kernel/extract_strings_batch.h` by
-//! bindgen (see `build.rs`), and the kernel itself is compiled into this crate
-//! as a static library: no shared object has to be deployed next to the engine,
-//! and the header / library / bindings cannot drift apart.
+//! Everything here is generated from `src/kernel/extract_strings_batch.h` and
+//! `src/adapters/auron/omni_subop_auron.h` by bindgen (see `build.rs`), and
+//! the kernel together with the C++ half of the Auron adapter is compiled into
+//! this crate as a static library: no shared object has to be deployed next to
+//! the engine, and the headers / library / bindings cannot drift apart.
 //!
 //! This crate is deliberately thin - it exposes the C ABI as is. Engine
 //! adapters (`omni-subop-auron`) build the safe layer on top of it.

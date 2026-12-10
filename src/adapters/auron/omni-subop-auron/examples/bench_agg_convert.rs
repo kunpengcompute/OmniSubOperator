@@ -3,8 +3,14 @@
 //! Wall-clock comparison of arrow's own row decoder against the micro-operator
 //! path for string grouping keys.
 //!
-//! Both paths are timed end to end for the same work: building the row pointer
-//! table, decoding, and assembling the arrow arrays. The micro-operator's
+//! The micro-operator is timed on two paths that produce the same arrays:
+//! `micro-op full` goes through the C++ half of the adapter (one call per
+//! batch, the path the seam uses) and `micro-op rust callbacks` drives the
+//! kernel through the Rust callbacks (the reference implementation). The
+//! stage timings below are for the Rust callbacks.
+//!
+//! Both decoders are timed end to end for the same work: building the row
+//! pointer table, decoding, and assembling the arrow arrays. The micro-operator's
 //! `SubOpSession::try_new` used to sit outside the timed loop, which flattered
 //! it (the real seam in `AggContext` builds a session for every batch).
 //!
@@ -19,6 +25,8 @@
 //!                        `full` minus this stage is the arrow sink's own cost
 //! * `arrow sink only`  - the sink's reserve / emit / finish sequence, driven
 //!                        by a plain loop instead of the kernel
+//! * `session only`     - building the row pointer table, the per-batch fixed
+//!                        cost shared by both micro-operator paths
 //! * `full`             - null check + classify + reserve + copy + offsets
 //!
 //! Run with:
@@ -231,9 +239,19 @@ fn measure_arrow(converter: &RowConverter, keys: &[&[u8]], bytes: u64) -> f64 {
     seconds.0
 }
 
-/// Decodes `columns` string columns of `keys` with one session and one kernel
-/// call per column, exactly like the `AggContext` seam does.
+/// Decodes `columns` string columns of `keys` in one call into the C++ half of
+/// the adapter, which is what the `AggContext` seam does.
 fn convert_all(keys: &[&[u8]], columns: usize) -> Vec<ArrayRef> {
+    let layout = RowLayout::new(vec![ColType::Var; columns], ASCENDING);
+    let session = SubOpSession::try_new(&layout, keys).expect("applicable");
+    session
+        .convert_columns(&vec![DataType::Utf8; columns])
+        .expect("convert columns")
+}
+
+/// The reference path: the same session driving the kernel through the Rust
+/// callbacks, one kernel call per column.
+fn convert_all_rust_callbacks(keys: &[&[u8]], columns: usize) -> Vec<ArrayRef> {
     let layout = RowLayout::new(vec![ColType::Var; columns], ASCENDING);
     let session = SubOpSession::try_new(&layout, keys).expect("applicable");
     (0..columns)
@@ -465,6 +483,22 @@ fn all_string_dataset(name: &str, shape: &str, columns: &[Vec<Option<String>>], 
         black_box(decoded);
     });
     report("micro-op full", micro, batch_rows(), bytes);
+    let rust_callbacks = measure(|| {
+        let decoded = convert_all_rust_callbacks(&keys, columns.len());
+        black_box(decoded);
+    });
+    report("micro-op rust callbacks", rust_callbacks, batch_rows(), bytes);
+
+    // The per-batch fixed cost shared by both micro-op paths: building the row
+    // pointer table. The standalone C++ benchmark (bench/ExtractStringsBench.cpp)
+    // does not include it.
+    let layout = RowLayout::new(vec![ColType::Var; columns.len()], ASCENDING);
+    let session_only = measure(|| {
+        let session = SubOpSession::try_new(&layout, &keys).expect("applicable");
+        // The whole session, so that building the row table cannot be elided.
+        black_box(&session);
+    });
+    report("micro-op session only", session_only, batch_rows(), 0);
     report_ratio(arrow, micro.0);
 
     let layout = RowLayout::new(vec![ColType::Var; columns.len()], ASCENDING);
@@ -502,8 +536,8 @@ fn mixed_dataset() {
     let micro = measure(|| {
         let session = SubOpSession::try_new(&layout, &keys).expect("applicable");
         let decoded = session
-            .convert_column(0, &DataType::Utf8)
-            .expect("convert column");
+            .convert_columns(&[DataType::Utf8])
+            .expect("convert columns");
         black_box(decoded);
     });
     report("micro-op (string col)", micro, batch_rows(), 0);

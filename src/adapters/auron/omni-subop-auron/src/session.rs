@@ -21,7 +21,7 @@ use omni_subop_sys::{
 };
 
 use crate::accessor::Accessor;
-use crate::row_format::RowLayout;
+use crate::row_format::{ColType, RowLayout};
 use crate::sink::{ArrowStringSink, SinkError};
 
 /// Why a column could not be converted; the caller logs it and falls back.
@@ -34,6 +34,15 @@ pub enum SubOpError {
     Sink(SinkError),
     /// The requested column is not a string column of this layout.
     NotAStringColumn(usize),
+    /// The C++ half of the adapter rejected the batch; the status code of the
+    /// C++ side is kept for the log.
+    Adapter(i32),
+    /// `data_types` does not list exactly the string columns of the layout,
+    /// or the layout contains a column the C++ adapter cannot step over.
+    UnsupportedLayout,
+    /// The rows were encoded with "nulls last" sort options, which the C++
+    /// half of the adapter does not read.
+    UnsupportedSortOptions,
 }
 
 impl std::fmt::Display for SubOpError {
@@ -42,6 +51,13 @@ impl std::fmt::Display for SubOpError {
             SubOpError::Kernel(code) => write!(f, "micro-operator kernel failed with code {code}"),
             SubOpError::Sink(error) => write!(f, "output assembly failed: {error}"),
             SubOpError::NotAStringColumn(col) => write!(f, "column {col} is not a string column"),
+            SubOpError::Adapter(code) => write!(f, "the C++ adapter failed with status {code}"),
+            SubOpError::UnsupportedLayout => {
+                write!(f, "the row layout is not supported by the C++ adapter")
+            }
+            SubOpError::UnsupportedSortOptions => {
+                write!(f, "rows encoded with nulls last are not supported")
+            }
         }
     }
 }
@@ -82,8 +98,67 @@ impl<'a> SubOpSession<'a> {
         self.layout
     }
 
+    /// Decodes every string column of the batch in one call and returns their
+    /// arrow arrays, in column order. This is the path the seam uses.
+    ///
+    /// The parsing runs in the C++ half of the adapter (see [`crate::cxx`]),
+    /// which drives the same kernel with callbacks compiled next to it; string
+    /// columns that follow another string column are located in one walk over
+    /// the rows instead of once per column.
+    ///
+    /// `data_types` lists the string columns in column order; each selects
+    /// `Utf8`/`LargeUtf8`/`Binary`/`LargeBinary` for its column. The arrays
+    /// borrow the buffers the C++ side filled, nothing is copied.
+    pub fn convert_columns(&self, data_types: &[DataType]) -> Result<Vec<ArrayRef>, SubOpError> {
+        // The C++ adapter reads the value sentinels the way a converter with
+        // "nulls first" writes them.
+        if !self.layout.sort().nulls_first {
+            return Err(SubOpError::UnsupportedSortOptions);
+        }
+        let mut specs: Vec<i32> = Vec::with_capacity(self.layout.len());
+        let mut string_types = data_types.iter();
+        for col in self.layout.cols() {
+            match *col {
+                // A fixed-width column occupies its payload plus one sentinel.
+                // A width of zero (the Null type) has no encoding of its own
+                // in the column description, so it falls back.
+                ColType::Fixed { width } => match i32::try_from(width) {
+                    Ok(width) if width > 0 => specs.push(width),
+                    _ => return Err(SubOpError::UnsupportedLayout),
+                },
+                ColType::Var => {
+                    let wide = match string_types.next() {
+                        Some(DataType::LargeUtf8 | DataType::LargeBinary) => true,
+                        Some(DataType::Utf8 | DataType::Binary) => false,
+                        Some(other) => {
+                            return Err(SubOpError::Sink(SinkError::UnsupportedType(
+                                other.clone(),
+                            )))
+                        }
+                        None => return Err(SubOpError::UnsupportedLayout),
+                    };
+                    specs.push(if wide { crate::cxx::STRING64 } else { crate::cxx::STRING32 });
+                }
+            }
+        }
+        if string_types.next().is_some() {
+            return Err(SubOpError::UnsupportedLayout);
+        }
+        let columns = crate::cxx::extract_strings(&self.rows, &specs, self.layout.sort().descending)
+            .map_err(SubOpError::Adapter)?;
+        columns
+            .into_iter()
+            .zip(data_types)
+            .map(|(column, data_type)| column.into_array(data_type).map_err(SubOpError::Sink))
+            .collect()
+    }
+
     /// Runs the micro-operator for one string column and returns its arrow
     /// array. `data_type` selects `Utf8`/`LargeUtf8`/`Binary`/`LargeBinary`.
+    ///
+    /// This drives the kernel through the Rust callbacks ([`crate::accessor`],
+    /// [`crate::sink`]); it is kept as the reference implementation that the
+    /// tests and the benchmark compare against [`Self::convert_columns`].
     pub fn convert_column(
         &self,
         col: usize,

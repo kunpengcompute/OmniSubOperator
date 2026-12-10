@@ -5,10 +5,12 @@
 // Two jobs, both pinned to the same checkout so the Rust side can never drift
 // from the C ABI (see docs/微算子框架Auron适配设计方案.md 4.3.1):
 //
-//   1. compile src/kernel/*.cpp into a static library linked by cargo, so no
-//      prebuilt shared object has to be deployed next to the engine;
-//   2. generate the bindings from src/kernel/extract_strings_batch.h with
-//      bindgen, including the layout tests that pin struct sizes and offsets.
+//   1. compile src/kernel/*.cpp and the C++ half of the Auron adapter into a
+//      static library linked by cargo, so no prebuilt shared object has to be
+//      deployed next to the engine;
+//   2. generate the bindings from the headers of that library (the kernel's
+//      C ABI and the Auron adapter's) with bindgen, including the layout tests
+//      that pin struct sizes and offsets.
 
 use std::env;
 use std::fs;
@@ -30,19 +32,33 @@ fn main() {
         "micro-operator header not found: {}",
         header.display()
     );
+    // <repo>/src/adapters/auron: the C++ half of the Auron adapter, which is
+    // compiled with the kernel and whose entry points are bound as well.
+    let adapter_dir = src_dir.join("adapters/auron");
+    let adapter_header = adapter_dir.join("omni_subop_auron.h");
+    let adapter_source = adapter_dir.join("omni_subop_auron.cpp");
+    assert!(
+        adapter_header.is_file() && adapter_source.is_file(),
+        "Auron adapter sources not found under {}",
+        adapter_dir.display()
+    );
 
-    compile_kernel(&kernel_dir, &src_dir);
-    generate_bindings(&header, &src_dir);
+    compile_kernel(&kernel_dir, &adapter_source, &src_dir);
+    generate_bindings(&header, &adapter_header, &src_dir);
 
     println!("cargo:rerun-if-changed=build.rs");
     for header in kernel_headers(&kernel_dir) {
         println!("cargo:rerun-if-changed={}", header.display());
         println!("cargo:rerun-if-changed={}", header.parent().unwrap().display());
     }
+    println!("cargo:rerun-if-changed={}", adapter_header.display());
+    println!("cargo:rerun-if-changed={}", adapter_source.display());
 }
 
-/// Compiles every micro-operator translation unit of the kernel.
-fn compile_kernel(kernel_dir: &Path, src_dir: &Path) {
+/// Compiles every micro-operator translation unit of the kernel, plus the
+/// C++ half of the Auron adapter (it calls the kernel and implements its
+/// callbacks in C++, so it has to see the same headers).
+fn compile_kernel(kernel_dir: &Path, adapter_source: &Path, src_dir: &Path) {
     let mut sources: Vec<PathBuf> = fs::read_dir(kernel_dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", kernel_dir.display()))
         .filter_map(|entry| entry.ok())
@@ -67,14 +83,16 @@ fn compile_kernel(kernel_dir: &Path, src_dir: &Path) {
     for source in sources {
         build.file(&source);
     }
+    build.file(adapter_source);
     build.warnings(true);
     build.compile("omni_subop");
 }
 
 /// Generates the bindings for the C ABI entry point and its types.
-fn generate_bindings(header: &Path, src_dir: &Path) {
+fn generate_bindings(header: &Path, adapter_header: &Path, src_dir: &Path) {
     let bindings = bindgen::Builder::default()
         .header(header.to_string_lossy())
+        .header(adapter_header.to_string_lossy())
         .clang_arg(format!("-I{}", src_dir.display()))
         // Only the strings-batch micro-operator surface: everything else in the
         // kernel headers is implementation detail.
