@@ -24,7 +24,7 @@
  * 语义：使用 kernel 固定的 Spark 对齐语义（NaN=最大、NaN==NaN、-0==+0、
  * 精确比较、varchar 不忽略尾随空格）。需要自定义语义或复合键时，直接在
  * 引擎侧调用 kernel 的通用回调入口 omni_subop_quick_sort
- * （kernel/sort/quick_sort.h）；本适配层不再提供回调版封装，避免同一算法
+ * （kernel/common/sort/quick_sort.h）；本适配层不再提供回调版封装，避免同一算法
  * 出现两套语义路径。
  *
  * 槽约定与 kernel 一致：values 为 8 字节槽数组（Omni 的 int64_t values[]）；
@@ -34,12 +34,12 @@
 #ifndef OMNI_SUBOP_ADAPTER_OMNIRUNTIME_QUICK_SORT_H
 #define OMNI_SUBOP_ADAPTER_OMNIRUNTIME_QUICK_SORT_H
 
-#include "kernel/sort/quick_sort.h"
-#include "kernel/sort/quick_sort_typed.h"
+#include "kernel/common/sort/quick_sort.h"
+#include "kernel/common/sort/quick_sort_typed.h"
 
 #if defined(OMNI_SUBOP_INLINE_CORE)
-#include "kernel/sort/QuickSortCore.h"
-#include "kernel/sort/QuickSortTypedCore.h"
+#include "kernel/common/sort/QuickSortCore.h"
+#include "kernel/common/sort/QuickSortTypedCore.h"
 #endif
 
 #include <cstring>
@@ -174,7 +174,7 @@ inline int32_t QuickSortDecimal128(int64_t *values, uint64_t *addresses,
 /*        }                                                            */
 /* 整数类型不在本入口内：Omni 走 QuickSortAscSIMD/DescSIMD（见设计文档   */
 /* §2.1）。需要标量实现时，在引擎 TU 内特化 QuickSortTraits，或直接调用  */
-/* kernel 的通用回调入口 omni_subop_quick_sort（kernel/sort/quick_sort.h）。*/
+/* kernel 的通用回调入口 omni_subop_quick_sort（kernel/common/sort/quick_sort.h）。*/
 /* ================================================================== */
 
 template <typename T> struct QuickSortTraits {

@@ -38,7 +38,7 @@
 
 #include "adapters/velox/sort/QuickSort.h"
 #include "adapters/velox/sort/SpillRadixSort.h"
-#include "kernel/sort/common.h"
+#include "kernel/common/sort/common.h"
 
 #include "velox/common/base/CompareFlags.h"
 #include "velox/common/base/PrefixSortConfig.h"
@@ -100,7 +100,7 @@ void PromoteLoadedVeloxToGlobalScope()
 /* Key layout + normalized-key encoding (PrefixSortEncoder rules)      */
 /* ------------------------------------------------------------------ */
 
-enum class KeyKind { kInt8, kInt16, kInt32, kInt64, kFloat, kDouble, kVarchar };
+enum class KeyKind { kInt8, kInt16, kInt32, kInt64, kFloat, kDouble, kVarchar, kInt128 };
 
 struct KeyDesc {
     int32_t nullByte;
@@ -113,9 +113,18 @@ struct KeyDesc {
 };
 
 struct EncodeCtx {
-    const RowContainer* container;
+    const RowContainer* container = nullptr;
+    /* Keys that ARE part of the normalized-key prefix. This may be a strict
+     * prefix of the sort keys: velox's PrefixSortLayout::generate() stops at
+     * the first key that cannot be normalized (or that would exceed the
+     * normalized-key byte budget) and lets residual full-row comparison
+     * resolve the remaining keys. */
     std::vector<KeyDesc> keys;
-    uint32_t prefixBytes;
+    uint32_t numKeys = 0;
+    uint32_t numNormalizedKeys = 0;
+    uint32_t prefixBytes = 0;
+    bool truncated = false;
+    bool truncatedByByteBudget = false;
 };
 
 bool BuildEncodeCtx(
@@ -134,8 +143,11 @@ bool BuildEncodeCtx(
     }
 
     uint32_t total = 0;
-    out.keys.clear();
+    out = EncodeCtx{};
+    out.container = container;
+    out.numKeys = static_cast<uint32_t>(keyTypes.size());
     out.keys.reserve(keyTypes.size());
+
     for (size_t i = 0; i < keyTypes.size(); ++i) {
         KeyDesc desc{};
         desc.ascending = compareFlags[i].ascending;
@@ -146,6 +158,7 @@ bool BuildEncodeCtx(
         desc.nullMask = column.nullMask();
         desc.dataOffset = column.offset();
 
+        bool encodable = true;
         switch (keyTypes[i]->kind()) {
             case TypeKind::TINYINT:
                 desc.kind = KeyKind::kInt8;
@@ -176,19 +189,42 @@ bool BuildEncodeCtx(
                 desc.kind = KeyKind::kVarchar;
                 desc.dataBytes = maxStringPrefixLength;
                 break;
+            case TypeKind::HUGEINT:
+            case TypeKind::TIMESTAMP:
+                /* 16-byte values: HUGEINT is int128_t, Timestamp is
+                 * {int64_t seconds_; uint64_t nanos_}. Both are ordered by
+                 * (signed high 8 bytes, unsigned low 8 bytes), which is the
+                 * same layout velox PrefixSortEncoder uses for int128 and
+                 * Timestamp. */
+                desc.kind = KeyKind::kInt128;
+                desc.dataBytes = 16;
+                break;
             default:
-                return false; /* unsupported key type -> native path */
+                /* Unsupported key type: end the normalized prefix here. The
+                 * remaining keys are resolved by residual full-row compare,
+                 * matching PrefixSortLayout::generate()'s partial prefix. */
+                encodable = false;
+                break;
         }
-        total += 1 + desc.dataBytes; /* null byte + payload */
+        if (!encodable) {
+            out.truncated = true;
+            break;
+        }
+
+        const uint32_t keyBytes = 1 + desc.dataBytes; /* null byte + payload */
+        if (total + keyBytes > maxNormalizedKeyBytes) {
+            out.truncated = true;
+            out.truncatedByByteBudget = true;
+            break;
+        }
+        total += keyBytes;
         out.keys.push_back(desc);
     }
 
-    if (total == 0 || total > maxNormalizedKeyBytes) {
-        return false;
-    }
+    out.numNormalizedKeys = static_cast<uint32_t>(out.keys.size());
     out.prefixBytes = total;
-    out.container = container;
-    return true;
+    /* No normalized key at all means the radix path cannot help. */
+    return out.numNormalizedKeys > 0 && out.prefixBytes > 0;
 }
 
 uint16_t Bswap16(uint16_t v)
@@ -313,6 +349,22 @@ void EncodeRow(void* ctx, char* row, uint8_t* dst)
                 if (copy < key.dataBytes) {
                     std::memset(data + copy, 0, key.dataBytes - copy);
                 }
+                break;
+            }
+            case KeyKind::kInt128: {
+                /* HUGEINT (int128_t) and TIMESTAMP ({int64_t seconds_,
+                 * uint64_t nanos_}) are both ordered by (signed high 8 bytes,
+                 * unsigned low 8 bytes): encode the high half sign-flipped and
+                 * the low half as-is, both big-endian. */
+                int64_t hi;
+                uint64_t lo;
+                std::memcpy(&hi, src, 8);
+                std::memcpy(&lo, src + 8, 8);
+                const uint64_t hiE =
+                    Bswap64(static_cast<uint64_t>(hi) ^ 0x8000000000000000ULL);
+                const uint64_t loE = Bswap64(lo);
+                std::memcpy(data, &hiE, 8);
+                std::memcpy(data + 8, &loE, 8);
                 break;
             }
         }
@@ -497,34 +549,78 @@ bool SortBufferQuickSortHookImpl(
 /* Hook 2: spill-run sort (SpillerBase::ensureSorted)                  */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Radix-sort applicability, mirroring velox SpillRadixSort::canSort()
+ * (velox/exec/SpillRadixSort.cpp:284) with SpillRadixSortConfig{} defaults
+ * (velox/exec/SpillRadixSort.h:31-52):
+ *   - numRows >= minRows (small runs lose to the comparator-based paths),
+ *   - at least one sort key can be normalized into the prefix,
+ *   - the normalized prefix fits in maxNormalizedKeyBytes.
+ * When a key cannot be normalized the prefix simply stops there and the
+ * remaining keys are resolved by residual full-row comparison, exactly like
+ * PrefixSortLayout::generate() does for a partial prefix.
+ */
+constexpr uint32_t kRadixMinRows = 1024;
+constexpr uint32_t kRadixMaxNormalizedKeyBytes = 64;
+constexpr uint32_t kRadixMaxStringPrefixLength = 16;
+
+/* Normalizes compareFlags the same way velox's compareFlagsOrDefault() does:
+ * an empty vector means "default flags for every sort key". */
+bool NormalizeCompareFlags(
+    const RowContainer* container,
+    const std::vector<CompareFlags>& compareFlags,
+    std::vector<CompareFlags>& out)
+{
+    if (container == nullptr) {
+        return false;
+    }
+    const size_t numKeys = container->keyTypes().size();
+    if (compareFlags.empty()) {
+        out.assign(numKeys, CompareFlags{});
+        return true;
+    }
+    if (compareFlags.size() != numKeys) {
+        return false;
+    }
+    out = compareFlags;
+    return true;
+}
+
 bool SpillerSortHookImpl(
     const RowContainer* container,
     const std::vector<CompareFlags>& compareFlags,
-    const PrefixSortConfig* config,
     MemoryPool* pool,
     char** rowPointers,
     uint32_t numRows)
 {
-    /* No prefix-sort config means the query opted out of normalized-key
-     * sorting; keep velox's gfx::timsort path. */
-    if (config == nullptr || numRows < 2) {
+    /* 
+     * The hook owns only the first branch. When the radix path does not apply
+     * it returns false and the engine keeps its own prefix-sort/timsort
+     * decision, so the engine's PrefixSortConfig is not needed here.
+     */
+    if (container == nullptr || rowPointers == nullptr || pool == nullptr) {
         return false;
     }
-    if (container == nullptr || rowPointers == nullptr || pool == nullptr) {
+    if (numRows < kRadixMinRows) {
+        return false;
+    }
+
+    std::vector<CompareFlags> normalizedFlags;
+    if (!NormalizeCompareFlags(container, compareFlags, normalizedFlags)) {
         return false;
     }
 
     EncodeCtx encCtx{};
     if (!BuildEncodeCtx(
-            container, compareFlags, config->maxStringPrefixLength,
-            config->maxNormalizedKeyBytes, encCtx)) {
+            container, normalizedFlags, kRadixMaxStringPrefixLength,
+            kRadixMaxNormalizedKeyBytes, encCtx)) {
         return false;
     }
 
     /* The adapter sorts its own row-pointer vector in place; copy the caller's
      * pointers in and write the sorted order back afterwards. */
     std::vector<char*> rows(rowPointers, rowPointers + numRows);
-    ResidualCtx residualCtx{container, &compareFlags};
+    ResidualCtx residualCtx{container, &normalizedFlags};
     PoolAllocCtx allocCtx{pool};
     const omni::subop::sort::RadixBufferAllocator allocator{
         &allocCtx, &PoolAllocate, &PoolFree};

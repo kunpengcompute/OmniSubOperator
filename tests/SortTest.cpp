@@ -18,12 +18,12 @@
  * OmniOperator (core/src/simd/func/quick_sort_simd.*).
  */
 
-#include "kernel/sort/quick_sort.h"
-#include "kernel/sort/quick_sort_typed.h"
-#include "kernel/sort/QuickSortTypedCore.h"
-#include "kernel/sort/radix_sort.h"
-#include "kernel/sort/merge_sort.h"
-#include "kernel/sort/topn_sort.h"
+#include "kernel/common/sort/quick_sort.h"
+#include "kernel/common/sort/quick_sort_typed.h"
+#include "kernel/common/sort/QuickSortTypedCore.h"
+#include "kernel/common/sort/radix_sort.h"
+#include "kernel/common/sort/merge_sort.h"
+#include "kernel/common/sort/topn_sort.h"
 #include "adapters/omniruntime/sort/QuickSort.h"
 #include "adapters/omniruntime/sort/MergeSort.h"
 #include "adapters/omniruntime/sort/TopNSort.h"

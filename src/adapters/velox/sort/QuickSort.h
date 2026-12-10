@@ -17,10 +17,10 @@
 #ifndef OMNI_SUBOP_ADAPTER_VELOX_QUICK_SORT_H
 #define OMNI_SUBOP_ADAPTER_VELOX_QUICK_SORT_H
 
-#include "kernel/sort/quick_sort.h"
+#include "kernel/common/sort/quick_sort.h"
 
 #if defined(OMNI_SUBOP_INLINE_CORE)
-#include "kernel/sort/QuickSortCore.h"
+#include "kernel/common/sort/QuickSortCore.h"
 #endif
 
 #include <cstring>

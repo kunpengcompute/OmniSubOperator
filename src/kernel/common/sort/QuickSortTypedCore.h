@@ -13,7 +13,7 @@
  * per-type QuickSort *implementations achieve with their own templates.
  *
  * Used by:
- *   - kernel/sort/quick_sort_typed.cpp  (the C ABI entry points)
+ *   - kernel/common/sort/quick_sort_typed.cpp  (the C ABI entry points)
  *   - adapters/.../sort/QuickSort.h    (OMNI_SUBOP_INLINE_CORE)
  */
 

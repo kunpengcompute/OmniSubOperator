@@ -43,7 +43,7 @@
 #ifndef OMNI_SUBOP_ADAPTER_OMNIRUNTIME_TOPN_SORT_H
 #define OMNI_SUBOP_ADAPTER_OMNIRUNTIME_TOPN_SORT_H
 
-#include "kernel/sort/topn_sort.h"
+#include "kernel/common/sort/topn_sort.h"
 
 #include <cstdint>
 

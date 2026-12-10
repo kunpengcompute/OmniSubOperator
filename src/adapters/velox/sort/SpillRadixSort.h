@@ -39,7 +39,7 @@
 #ifndef OMNI_SUBOP_ADAPTER_VELOX_SPILL_RADIX_SORT_H
 #define OMNI_SUBOP_ADAPTER_VELOX_SPILL_RADIX_SORT_H
 
-#include "kernel/sort/radix_sort.h"
+#include "kernel/common/sort/radix_sort.h"
 
 #include <algorithm>
 #include <cstring>

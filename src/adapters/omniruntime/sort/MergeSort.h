@@ -50,7 +50,7 @@
 #ifndef OMNI_SUBOP_ADAPTER_OMNIRUNTIME_MERGE_SORT_H
 #define OMNI_SUBOP_ADAPTER_OMNIRUNTIME_MERGE_SORT_H
 
-#include "kernel/sort/merge_sort.h"
+#include "kernel/common/sort/merge_sort.h"
 
 #include <vector>
 

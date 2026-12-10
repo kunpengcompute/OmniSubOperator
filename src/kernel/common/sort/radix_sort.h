@@ -49,12 +49,17 @@ OMNI_SUBOP_API int32_t omni_subop_radix_sort_lsd(
     int32_t ascending);
 
 /*
- * MSD radix sort: recursively buckets by the most-significant differing
- * byte; falls back to insertion-style handling for small buckets.
- * Not stable (order of equal-key records may change).
+ * MSD radix sort: buckets by the most-significant byte of the range, then
+ * recurses per bucket. Mirrors the two optimizations of Omni's RadixSortMSD:
  *
- * Same parameter contract as LSD. sortingBytes <= 8 recommended
- * (one pass per byte; 16-byte keys would do 16 passes).
+ *   - a byte that is constant across the range is skipped without a scatter
+ *     pass (long common prefixes are cheap), and
+ *   - a bucket smaller than 1M rows is finished with a stable LSD pass
+ *     sequence instead of deeper recursion.
+ *
+ * Same parameter contract as LSD: byte 0 of the key is the most significant.
+ * The implementation scatters stably, so records with equal keys keep their
+ * relative order.
  */
 OMNI_SUBOP_API int32_t omni_subop_radix_sort_msd(
     uint8_t *data,
