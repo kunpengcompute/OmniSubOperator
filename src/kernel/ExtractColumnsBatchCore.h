@@ -164,7 +164,6 @@ inline int32_t ExtractColumnsBatch(
     }
 
     /* Pass 2: one emit pass per column. */
-    uint32_t runSizes[kSinkRunSize];
     for (int32_t column = 0; column < numColumns; ++column) {
         const OmniSubOpStringSink &sink = args->sinks[column];
         if (totalBytes[column] > 0 &&
@@ -184,61 +183,23 @@ inline int32_t ExtractColumnsBatch(
             }
         }
 
-        /* Column `column` of row r is the ref at r * numColumns. */
-        const size_t stride = static_cast<size_t>(numColumns);
-        int32_t i = 0;
-        while (i < numRows) {
-            const OmniSubOpStringRef &first = slots[static_cast<size_t>(i) * stride + column];
-            if (first.kind == OMNI_SUBOP_STRING_INVALID) {
-                int32_t run = 0;
-                while (i + run < numRows && run < kSinkRunSize &&
-                       slots[static_cast<size_t>(i + run) * stride + column].kind ==
-                               OMNI_SUBOP_STRING_INVALID) {
-                    ++run;
-                }
-                if (sink.setNullRun != nullptr) {
-                    sink.setNullRun(sink.ctx, i, run);
-                } else {
-                    for (int32_t k = 0; k < run; ++k) {
-                        sink.setNull(sink.ctx, i + k);
-                    }
-                }
-                i += run;
-                continue;
-            }
-
-            const char *const firstDst = dst;
-            int32_t run = 0;
-            while (i + run < numRows && run < kSinkRunSize) {
-                const OmniSubOpStringRef &ref = slots[static_cast<size_t>(i + run) * stride + column];
-                if (ref.kind == OMNI_SUBOP_STRING_BLOCKED) {
-                    const int32_t decoded = BlockedCopy(
-                            dst, ref.data, ref.storageSize, ref.size, blockedDescending);
-                    if (decoded < 0 || static_cast<uint32_t>(decoded) != ref.size) {
-                        return OMNI_SUBOP_ERR_ACCESSOR;
-                    }
-                } else if (ref.kind == OMNI_SUBOP_STRING_CONTIGUOUS) {
-                    CopyStringBytes(dst, ref.data, ref.size);
-                } else {
-                    break;
-                }
-                runSizes[run] = ref.size;
-                dst += ref.size;
-                ++run;
-            }
-            if (run == 0) {
-                return OMNI_SUBOP_ERR_ACCESSOR;
-            }
-            if (sink.emitOutOfLineRun != nullptr) {
-                sink.emitOutOfLineRun(sink.ctx, i, firstDst, runSizes, run);
-            } else {
-                const char *cursor = firstDst;
-                for (int32_t k = 0; k < run; ++k) {
-                    sink.emitOutOfLine(sink.ctx, i + k, cursor, runSizes[k]);
-                    cursor += runSizes[k];
-                }
-            }
-            i += run;
+        /* The emit pass is the one of the single-column entry, with the refs
+         * of this column `numColumns` apart and without the INLINE and
+         * MULTI_PIECE cases: the scan pass only accepts CONTIGUOUS and
+         * BLOCKED. */
+        const int32_t emitStatus = EmitStringColumn<false, false>(
+                slots,
+                numRows,
+                0,
+                numColumns,
+                column,
+                dst,
+                blockedDescending,
+                nullptr,
+                nullptr,
+                sink);
+        if (emitStatus != OMNI_SUBOP_OK) {
+            return emitStatus;
         }
 
         if (results != nullptr) {

@@ -322,6 +322,169 @@ inline int32_t ClassifySlot(
 }
 
 
+/* Emits the slots of one string column, in ascending row order, into `dst`
+ * (the buffer the sink reserved) and through the callbacks of `sink`.
+ *
+ * This is the emit pass of both entries; the kinds and the callbacks are
+ * those of ExtractStringsBatch. Null slots (kind OMNI_SUBOP_STRING_INVALID)
+ * are marked with setNull / setNullRun, INLINE strings go through
+ * emitInline / emitInlineRun, and every out-of-line kind is decoded into
+ * `dst` and reported with emitOutOfLine / emitOutOfLineRun, one call per
+ * run of up to kSinkRunSize rows. MULTI_PIECE strings need
+ * `readMultiPiece`; the callers make sure it is set before such a slot
+ * gets here.
+ *
+ * The slots of consecutive rows are `stride` entries apart (plus `column`
+ * for the first one). With kUnitStride the stride is 1 and known at
+ * compile time, which is the layout of the single-column entry.
+ *
+ * With kAllKinds clear the slots hold null, CONTIGUOUS or BLOCKED refs only
+ * (what the scan pass of the multi-column entry accepts): the INLINE and
+ * MULTI_PIECE cases are then left out of the generated code.
+ *
+ * Returns OMNI_SUBOP_OK or an error code; on error the output may be
+ * partially written. */
+template <bool kUnitStride, bool kAllKinds = true>
+inline int32_t EmitStringColumn(
+        const OmniSubOpStringRef *slots,
+        int32_t numRows,
+        int32_t resultOffset,
+        int32_t stride,
+        int32_t column,
+        char *dst,
+        bool blockedDescending,
+        int32_t (*readMultiPiece)(void *, const OmniSubOpStringRef *, char *),
+        void *accessorCtx,
+        const OmniSubOpStringSink &sink)
+{
+    if constexpr (!kAllKinds) {
+        (void)readMultiPiece;
+        (void)accessorCtx;
+    }
+    const auto slotAt = [&](int32_t index) -> const OmniSubOpStringRef & {
+        if constexpr (kUnitStride) {
+            return slots[index];
+        } else {
+            return slots[static_cast<size_t>(index) * static_cast<size_t>(stride) +
+                    static_cast<size_t>(column)];
+        }
+    };
+    const char *runFields[kSinkRunSize];
+    int32_t i = 0;
+    while (i < numRows) {
+        const int32_t kind = slotAt(i).kind;
+        const int32_t resultIndex = resultOffset + i;
+
+        if (kind == kSlotNull) {
+            int32_t run = 0;
+            while (i + run < numRows && run < kSinkRunSize &&
+                   slotAt(i + run).kind == kSlotNull) {
+                ++run;
+            }
+            if (sink.setNullRun != nullptr) {
+                sink.setNullRun(sink.ctx, resultIndex, run);
+            } else {
+                for (int32_t k = 0; k < run; ++k) {
+                    sink.setNull(sink.ctx, resultIndex + k);
+                }
+            }
+            i += run;
+            continue;
+        }
+
+        /* `kAllKinds &&` folds away at compile time; see the template. */
+        if (kAllKinds && kind == OMNI_SUBOP_STRING_INLINE) {
+            if (sink.emitInlineRun != nullptr) {
+                const uint32_t storageSize = slotAt(i).storageSize;
+                int32_t run = 0;
+                while (i + run < numRows && run < kSinkRunSize &&
+                       slotAt(i + run).kind == OMNI_SUBOP_STRING_INLINE &&
+                       slotAt(i + run).storageSize == storageSize) {
+                    runFields[run] = slotAt(i + run).data;
+                    ++run;
+                }
+                sink.emitInlineRun(
+                    sink.ctx, resultIndex, runFields, storageSize, run);
+                i += run;
+            } else {
+                sink.emitInline(
+                    sink.ctx, resultIndex, slotAt(i).data, slotAt(i).storageSize);
+                ++i;
+            }
+            continue;
+        }
+
+        /* Out-of-line strings (contiguous, multi-piece or blocked). The bytes of
+         * consecutive rows are appended sequentially to the reserved buffer, so
+         * the whole run is emitted with a single call (firstDst plus the
+         * per-row sizes) - blocked payloads are decoded straight into that
+         * buffer, which is what removes the per-row accessor round trip. */
+        if (kind == OMNI_SUBOP_STRING_CONTIGUOUS ||
+            kind == OMNI_SUBOP_STRING_MULTI_PIECE ||
+            kind == OMNI_SUBOP_STRING_BLOCKED) {
+            uint32_t runSizes[kSinkRunSize];
+            const char *const firstDst = dst;
+            int32_t run = 0;
+            while (i + run < numRows && run < kSinkRunSize) {
+                const OmniSubOpStringRef &slot = slotAt(i + run);
+                /* Anything else ends the run: with kAllKinds clear that
+                 * includes MULTI_PIECE, and it always includes null slots. */
+                if (slot.kind != OMNI_SUBOP_STRING_CONTIGUOUS &&
+                    slot.kind != OMNI_SUBOP_STRING_BLOCKED &&
+                    (!kAllKinds || slot.kind != OMNI_SUBOP_STRING_MULTI_PIECE)) {
+                    break;
+                }
+                if (kAllKinds && slot.kind == OMNI_SUBOP_STRING_MULTI_PIECE) {
+                    OmniSubOpStringRef ref{
+                            slot.data,
+                            slot.size,
+                            0,
+                            OMNI_SUBOP_STRING_MULTI_PIECE,
+                            0};
+                    const int32_t rc =
+                        readMultiPiece(accessorCtx, &ref, dst);
+                    if (rc != 0) {
+                        return OMNI_SUBOP_ERR_READ_FAILED;
+                    }
+                } else if (slot.kind == OMNI_SUBOP_STRING_BLOCKED) {
+                    const int32_t decoded = BlockedCopy(
+                            dst,
+                            slot.data,
+                            slot.storageSize,
+                            slot.size,
+                            blockedDescending);
+                    if (decoded < 0 ||
+                        static_cast<uint32_t>(decoded) != slot.size) {
+                        return OMNI_SUBOP_ERR_ACCESSOR;
+                    }
+                } else {
+                    CopyStringBytes(dst, slot.data, slot.size);
+                }
+                runSizes[run] = slot.size;
+                dst += slot.size;
+                ++run;
+            }
+            if (sink.emitOutOfLineRun != nullptr) {
+                sink.emitOutOfLineRun(
+                        sink.ctx, resultIndex, firstDst, runSizes, run);
+            } else {
+                const char *p = firstDst;
+                for (int32_t k = 0; k < run; ++k) {
+                    sink.emitOutOfLine(
+                            sink.ctx, resultIndex + k, p, runSizes[k]);
+                    p += runSizes[k];
+                }
+            }
+            i += run;
+            continue;
+        }
+
+        /* Defensive: unknown kind (the accessor contract forbids it). */
+        return OMNI_SUBOP_ERR_ACCESSOR;
+    }
+    return OMNI_SUBOP_OK;
+}
+
 /*
  * Two-pass batch string extraction; see kernel/extract_strings_batch.h for
  * the contract. Non-null rows are collected into runs of
@@ -543,119 +706,21 @@ inline int32_t ExtractStringsBatch(
         }
     }
 
-    /* Pass 2: emit result slots in ascending index order. Consecutive rows of
-     * the same kind go through the optional run callbacks (one indirect call
-     * per run instead of per row); everything else uses the per-row
-     * callbacks. */
-    const char *runFields[kSinkRunSize];
-    int32_t i = 0;
-    while (i < numRows) {
-        const int32_t kind = slots[i].kind;
-        const int32_t resultIndex = resultOffset + i;
-
-        if (kind == kSlotNull) {
-            int32_t run = 0;
-            while (i + run < numRows && run < kSinkRunSize &&
-                   slots[i + run].kind == kSlotNull) {
-                ++run;
-            }
-            if (sink.setNullRun != nullptr) {
-                sink.setNullRun(sink.ctx, resultIndex, run);
-            } else {
-                for (int32_t k = 0; k < run; ++k) {
-                    sink.setNull(sink.ctx, resultIndex + k);
-                }
-            }
-            i += run;
-            continue;
-        }
-
-        if (kind == OMNI_SUBOP_STRING_INLINE) {
-            if (sink.emitInlineRun != nullptr) {
-                const uint32_t storageSize = slots[i].storageSize;
-                int32_t run = 0;
-                while (i + run < numRows && run < kSinkRunSize &&
-                       slots[i + run].kind == OMNI_SUBOP_STRING_INLINE &&
-                       slots[i + run].storageSize == storageSize) {
-                    runFields[run] = slots[i + run].data;
-                    ++run;
-                }
-                sink.emitInlineRun(
-                    sink.ctx, resultIndex, runFields, storageSize, run);
-                i += run;
-            } else {
-                sink.emitInline(
-                    sink.ctx, resultIndex, slots[i].data, slots[i].storageSize);
-                ++i;
-            }
-            continue;
-        }
-
-        /* Out-of-line strings (contiguous, multi-piece or blocked). The bytes of
-         * consecutive rows are appended sequentially to the reserved buffer, so
-         * the whole run is emitted with a single call (firstDst plus the
-         * per-row sizes) - blocked payloads are decoded straight into that
-         * buffer, which is what removes the per-row accessor round trip. */
-        if (kind == OMNI_SUBOP_STRING_CONTIGUOUS ||
-            kind == OMNI_SUBOP_STRING_MULTI_PIECE ||
-            kind == OMNI_SUBOP_STRING_BLOCKED) {
-            uint32_t runSizes[kSinkRunSize];
-            const char *const firstDst = dst;
-            int32_t run = 0;
-            while (i + run < numRows && run < kSinkRunSize) {
-                const OmniSubOpStringRef &slot = slots[i + run];
-                if (slot.kind != OMNI_SUBOP_STRING_CONTIGUOUS &&
-                    slot.kind != OMNI_SUBOP_STRING_MULTI_PIECE &&
-                    slot.kind != OMNI_SUBOP_STRING_BLOCKED) {
-                    break;
-                }
-                if (slot.kind == OMNI_SUBOP_STRING_MULTI_PIECE) {
-                    OmniSubOpStringRef ref{
-                            slot.data,
-                            slot.size,
-                            0,
-                            OMNI_SUBOP_STRING_MULTI_PIECE,
-                            0};
-                    const int32_t rc =
-                        accessor.readMultiPiece(accessor.ctx, &ref, dst);
-                    if (rc != 0) {
-                        return OMNI_SUBOP_ERR_READ_FAILED;
-                    }
-                } else if (slot.kind == OMNI_SUBOP_STRING_BLOCKED) {
-                    const int32_t decoded = BlockedCopy(
-                            dst,
-                            slot.data,
-                            slot.storageSize,
-                            slot.size,
-                            blockedDescending);
-                    if (decoded < 0 ||
-                        static_cast<uint32_t>(decoded) != slot.size) {
-                        return OMNI_SUBOP_ERR_ACCESSOR;
-                    }
-                } else {
-                    CopyStringBytes(dst, slot.data, slot.size);
-                }
-                runSizes[run] = slot.size;
-                dst += slot.size;
-                ++run;
-            }
-            if (sink.emitOutOfLineRun != nullptr) {
-                sink.emitOutOfLineRun(
-                        sink.ctx, resultIndex, firstDst, runSizes, run);
-            } else {
-                const char *p = firstDst;
-                for (int32_t k = 0; k < run; ++k) {
-                    sink.emitOutOfLine(
-                            sink.ctx, resultIndex + k, p, runSizes[k]);
-                    p += runSizes[k];
-                }
-            }
-            i += run;
-            continue;
-        }
-
-        /* Defensive: unknown kind (the accessor contract forbids it). */
-        return OMNI_SUBOP_ERR_ACCESSOR;
+    /* Pass 2: emit result slots in ascending index order, through the emit
+     * pass shared with the multi-column entry (EmitStringColumn). */
+    const int32_t emitStatus = EmitStringColumn<true>(
+            slots,
+            numRows,
+            resultOffset,
+            1,
+            0,
+            dst,
+            blockedDescending,
+            accessor.readMultiPiece,
+            accessor.ctx,
+            sink);
+    if (emitStatus != OMNI_SUBOP_OK) {
+        return emitStatus;
     }
 
     if (result != nullptr) {
