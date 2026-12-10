@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "kernel/common/error_code.h"
+#include "kernel/extract_columns_batch.h"
 #include "kernel/extract_strings_batch.h"
 
 namespace {
@@ -431,6 +432,256 @@ void release(std::vector<ColumnSink> &sinks)
 
 } // namespace
 
+namespace {
+
+OmniSubOpStringSink sink_callbacks(ColumnSink &sink)
+{
+    OmniSubOpStringSink callbacks{};
+    callbacks.ctx = &sink;
+    callbacks.fillNotNull = &sink_noop_fill;
+    callbacks.setNull = nullptr;
+    callbacks.setNullRun = &sink_set_null_run;
+    callbacks.reserve = &sink_reserve;
+    callbacks.emitOutOfLine = &sink_emit_out_of_line;
+    callbacks.emitOutOfLineRun = &sink_emit_out_of_line_run;
+    return callbacks;
+}
+
+/* Whether every string column is decoded in one kernel call.
+ *
+ * With several string columns that is clearly faster: the rows are resolved
+ * once and each row is walked once for all columns. With a single short
+ * string column the per-column call measured a few percent faster (its
+ * callbacks do less per row), so it is used for that case.
+ *
+ * OMNI_SUBOP_AURON_KERNEL=multi or =single forces one path; unset selects by
+ * the number of string columns. */
+bool one_pass_kernel(size_t string_columns)
+{
+    static const int forced = [] {
+        const char *mode = std::getenv("OMNI_SUBOP_AURON_KERNEL");
+        return mode == nullptr ? 0 : (std::strcmp(mode, "multi") == 0 ? 1 : -1);
+    }();
+    if (forced != 0) {
+        return forced > 0;
+    }
+    return string_columns > 1;
+}
+
+/* The row layout, as `locate_run` needs it. */
+struct LocateContext {
+    /* Bytes occupied by the fixed-width columns in front of string column j,
+     * counted from the end of string column j - 1 (or from the start of the
+     * row for j = 0). */
+    std::vector<uint32_t> fixed_skip;
+};
+
+/* Walks each row once, from its first column to its last, and reports every
+ * string column of the row: fixed-width columns are stepped over, and a
+ * string column's length tells where the next column starts. Nulls are
+ * reported here as well, so no separate null check is needed. */
+template <bool kDescending>
+int32_t locate_run(
+        void *ctx,
+        const char *const *rows,
+        const int32_t *indices,
+        int32_t num_rows,
+        int32_t num_columns,
+        OmniSubOpStringRef *out)
+{
+    const auto *layout = static_cast<const LocateContext *>(ctx);
+    const uint32_t *fixed_skip = layout->fixed_skip.data();
+    for (int32_t k = 0; k < num_rows; ++k) {
+        const uint8_t *row = reinterpret_cast<const uint8_t *>(rows[k]);
+        OmniSubOpStringRef *cells =
+                out + static_cast<size_t>(indices[k]) * static_cast<size_t>(num_columns);
+        uint32_t position = 0;
+        for (int32_t j = 0; j < num_columns; ++j) {
+            position += fixed_skip[j];
+            const uint8_t sentinel = row[position];
+            OmniSubOpStringRef ref{nullptr, 0, 0, OMNI_SUBOP_STRING_INVALID, 0};
+            if (sentinel == kNullSentinel) {
+                position += 1;
+            } else if (sentinel == invert<kDescending>(kEmptySentinel)) {
+                ref.data = reinterpret_cast<const char *>(row + position);
+                ref.kind = OMNI_SUBOP_STRING_CONTIGUOUS; /* an empty value */
+                position += 1;
+            } else if (sentinel == invert<kDescending>(kNonEmptySentinel)) {
+                uint32_t decoded = 0;
+                const int64_t storage = chain_length<kDescending>(row + position + 1, &decoded);
+                if (storage < 0) {
+                    return -1;
+                }
+                ref.data = reinterpret_cast<const char *>(row + position + 1);
+                ref.size = decoded;
+                ref.storageSize = static_cast<uint32_t>(storage);
+                ref.kind = OMNI_SUBOP_STRING_BLOCKED;
+                position += 1 + static_cast<uint32_t>(storage);
+            } else {
+                return -1;
+            }
+            cells[j] = ref;
+        }
+    }
+    return 0;
+}
+
+/* One kernel call for the whole batch: the kernel resolves the rows once and
+ * `locate_run` reports every string column of a run at a time. */
+int32_t extract_one_pass(
+        const char *const *rows,
+        int32_t num_rows,
+        const int32_t *column_specs,
+        int32_t num_columns,
+        bool is_descending,
+        std::vector<ColumnSink> &sinks)
+{
+    LocateContext context;
+    context.fixed_skip.resize(sinks.size(), 0);
+    {
+        /* Fixed-width bytes between consecutive string columns. */
+        size_t next = 0;
+        uint32_t skip = 0;
+        for (int32_t c = 0; c < num_columns; ++c) {
+            if (column_specs[c] > 0) {
+                skip += 1 + static_cast<uint32_t>(column_specs[c]);
+            } else {
+                context.fixed_skip[next++] = skip;
+                skip = 0;
+            }
+        }
+    }
+    std::vector<OmniSubOpStringSink> callbacks(sinks.size());
+    for (size_t s = 0; s < sinks.size(); ++s) {
+        callbacks[s] = sink_callbacks(sinks[s]);
+    }
+
+    OmniSubOpExtractColumnsArgs args{};
+    args.rows = rows;
+    args.numRows = num_rows;
+    args.numColumns = static_cast<int32_t>(sinks.size());
+    args.ctx = &context;
+    args.locateRun = is_descending ? &locate_run<true> : &locate_run<false>;
+    args.sinks = callbacks.data();
+    args.flags = is_descending ? OMNI_SUBOP_FLAG_BLOCKED_DESCENDING : 0;
+    const int32_t status = omni_subop_extract_columns_batch(&args, nullptr);
+    if (status != OMNI_SUBOP_OK) {
+        return status;
+    }
+    for (ColumnSink &sink : sinks) {
+        /* Trailing rows that were not emitted are null. */
+        open_run(sink, num_rows);
+        if (sink.failed) {
+            return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+        }
+    }
+    return OMNI_SUBOP_OK;
+}
+
+/* One kernel call per string column; the callbacks locate their column
+ * themselves, through the location table when another string column comes
+ * before it. Kept as the alternative to the one-pass path. */
+int32_t extract_per_column_kernel(
+        const char *const *rows,
+        int32_t num_rows,
+        const int32_t *column_specs,
+        int32_t num_columns,
+        const std::vector<int32_t> &string_index_of,
+        bool is_descending,
+        std::vector<ColumnSink> &sinks)
+{
+    const size_t string_columns = sinks.size();
+
+    /* A string column needs the location table when another string column
+     * comes before it; otherwise its position is a constant. */
+    std::vector<char> needs_table(string_columns, 0);
+    bool saw_string = false;
+    for (int32_t c = 0; c < num_columns; ++c) {
+        if (column_specs[c] <= 0) {
+            needs_table[static_cast<size_t>(string_index_of[static_cast<size_t>(c)])] =
+                    static_cast<char>(saw_string);
+            saw_string = true;
+        }
+    }
+    std::vector<Located> table;
+    if (saw_string && needs_table.size() > 1) {
+        bool any = false;
+        for (char flag : needs_table) {
+            any = any || flag != 0;
+        }
+        if (any) {
+            table.resize(string_columns * static_cast<size_t>(num_rows));
+            const int32_t status = is_descending
+                    ? build_location_table<true>(
+                              rows, num_rows, column_specs, num_columns,
+                              string_index_of, needs_table, table)
+                    : build_location_table<false>(
+                              rows, num_rows, column_specs, num_columns,
+                              string_index_of, needs_table, table);
+            if (status != OMNI_SUBOP_OK) {
+                return status;
+            }
+        }
+    }
+
+    for (size_t s = 0; s < string_columns; ++s) {
+        ColumnSink &sink = sinks[s];
+        FixedPosition<false> fixed;
+        TablePosition tabulated;
+        OmniSubOpStringAccessor accessor{};
+        if (needs_table[s]) {
+            /* The sort order does not matter here: the table was built for it. */
+            tabulated.located = table.data() + s * static_cast<size_t>(num_rows);
+            accessor.ctx = &tabulated;
+            accessor.get = &table_get;
+            accessor.isNullRun = &table_is_null_run;
+            accessor.getRun = &table_get_run;
+        } else {
+            /* Sum of the encoded lengths of the fixed-width columns in front. */
+            uint32_t position = 0;
+            for (int32_t c = 0; c < num_columns; ++c) {
+                if (string_index_of[static_cast<size_t>(c)] == static_cast<int32_t>(s)) {
+                    break;
+                }
+                position += 1 + static_cast<uint32_t>(column_specs[c]);
+            }
+            fixed.position = position;
+            accessor.ctx = &fixed;
+            /* The context is only read through `position`, so one object
+             * serves both instantiations. */
+            if (is_descending) {
+                accessor.get = &FixedPosition<true>::get;
+                accessor.isNullRun = &FixedPosition<true>::is_null_run;
+                accessor.getRun = &FixedPosition<true>::get_run;
+            } else {
+                accessor.get = &FixedPosition<false>::get;
+                accessor.isNullRun = &FixedPosition<false>::is_null_run;
+                accessor.getRun = &FixedPosition<false>::get_run;
+            }
+        }
+
+        OmniSubOpExtractStringsArgs args{};
+        args.rows = rows;
+        args.numRows = num_rows;
+        args.hasNulls = 0; /* nulls are reported by the accessor */
+        args.accessor = accessor;
+        args.sink = sink_callbacks(sink);
+        args.flags = is_descending ? OMNI_SUBOP_FLAG_BLOCKED_DESCENDING : 0;
+        OmniSubOpExtractStringsResult counters{};
+        const int32_t status = omni_subop_extract_strings_batch(&args, &counters);
+        if (status == OMNI_SUBOP_OK) {
+            /* Trailing rows that were not emitted are null. */
+            open_run(sink, num_rows);
+        }
+        if (status != OMNI_SUBOP_OK || sink.failed) {
+            return status != OMNI_SUBOP_OK ? status : OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+        }
+    }
+    return OMNI_SUBOP_OK;
+}
+
+} // namespace
+
 extern "C" int32_t omni_subop_auron_extract_strings(
         const char *const *rows,
         int32_t num_rows,
@@ -482,102 +733,19 @@ extern "C" int32_t omni_subop_auron_extract_strings(
         }
     }
 
-    /* A string column needs the location table when another string column
-     * comes before it; otherwise its position is a constant. */
-    std::vector<char> needs_table(string_columns, 0);
-    bool saw_string = false;
-    for (int32_t c = 0; c < num_columns; ++c) {
-        if (column_specs[c] <= 0) {
-            needs_table[static_cast<size_t>(string_index_of[static_cast<size_t>(c)])] =
-                    static_cast<char>(saw_string);
-            saw_string = true;
-        }
+    const int32_t status = one_pass_kernel(string_columns)
+            ? extract_one_pass(
+                      rows, num_rows, column_specs, num_columns,
+                      is_descending, sinks)
+            : extract_per_column_kernel(
+                      rows, num_rows, column_specs, num_columns,
+                      string_index_of, is_descending, sinks);
+    if (status != OMNI_SUBOP_OK) {
+        release(sinks);
+        return status;
     }
-    std::vector<Located> table;
-    if (saw_string && needs_table.size() > 1) {
-        bool any = false;
-        for (char flag : needs_table) {
-            any = any || flag != 0;
-        }
-        if (any) {
-            table.resize(string_columns * static_cast<size_t>(num_rows));
-            const int32_t status = is_descending
-                    ? build_location_table<true>(
-                              rows, num_rows, column_specs, num_columns,
-                              string_index_of, needs_table, table)
-                    : build_location_table<false>(
-                              rows, num_rows, column_specs, num_columns,
-                              string_index_of, needs_table, table);
-            if (status != OMNI_SUBOP_OK) {
-                release(sinks);
-                return status;
-            }
-        }
-    }
-
     for (size_t s = 0; s < string_columns; ++s) {
-        ColumnSink &sink = sinks[s];
-        FixedPosition<false> fixed;
-        TablePosition tabulated;
-        OmniSubOpStringAccessor accessor{};
-        if (needs_table[s]) {
-            /* The sort order does not matter here: the table was built for it. */
-            tabulated.located = table.data() + s * static_cast<size_t>(num_rows);
-            accessor.ctx = &tabulated;
-            accessor.get = &table_get;
-            accessor.isNullRun = &table_is_null_run;
-            accessor.getRun = &table_get_run;
-        } else {
-            /* Sum of the encoded lengths of the fixed-width columns in front. */
-            uint32_t position = 0;
-            for (int32_t c = 0; c < num_columns; ++c) {
-                if (string_index_of[static_cast<size_t>(c)] == static_cast<int32_t>(s)) {
-                    break;
-                }
-                position += 1 + static_cast<uint32_t>(column_specs[c]);
-            }
-            fixed.position = position;
-            accessor.ctx = &fixed;
-            /* The context is only read through `position`, so one object
-             * serves both instantiations. */
-            if (is_descending) {
-                accessor.get = &FixedPosition<true>::get;
-                accessor.isNullRun = &FixedPosition<true>::is_null_run;
-                accessor.getRun = &FixedPosition<true>::get_run;
-            } else {
-                accessor.get = &FixedPosition<false>::get;
-                accessor.isNullRun = &FixedPosition<false>::is_null_run;
-                accessor.getRun = &FixedPosition<false>::get_run;
-            }
-        }
-
-        OmniSubOpStringSink callbacks{};
-        callbacks.ctx = &sink;
-        callbacks.fillNotNull = &sink_noop_fill;
-        callbacks.setNull = nullptr;
-        callbacks.setNullRun = &sink_set_null_run;
-        callbacks.reserve = &sink_reserve;
-        callbacks.emitOutOfLine = &sink_emit_out_of_line;
-        callbacks.emitOutOfLineRun = &sink_emit_out_of_line_run;
-
-        OmniSubOpExtractStringsArgs args{};
-        args.rows = rows;
-        args.numRows = num_rows;
-        args.hasNulls = 0; /* nulls are reported by the accessor */
-        args.accessor = accessor;
-        args.sink = callbacks;
-        args.flags = is_descending ? OMNI_SUBOP_FLAG_BLOCKED_DESCENDING : 0;
-        OmniSubOpExtractStringsResult counters{};
-        const int32_t status = omni_subop_extract_strings_batch(&args, &counters);
-        if (status == OMNI_SUBOP_OK) {
-            /* Trailing rows that were not emitted are null. */
-            open_run(sink, num_rows);
-        }
-        if (status != OMNI_SUBOP_OK || sink.failed) {
-            release(sinks);
-            return status != OMNI_SUBOP_OK ? status : OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
-        }
-
+        const ColumnSink &sink = sinks[s];
         OmniSubOpAuronColumn &column = out[s];
         column.values = sink.values;
         column.values_len = sink.values_len;
