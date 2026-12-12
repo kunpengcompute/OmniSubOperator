@@ -4,19 +4,21 @@
 //! The kernel reads rows and writes its output through callbacks. With the
 //! callbacks written in Rust (see [`crate::accessor`] and [`crate::sink`]) a
 //! batch costs two calls across the language boundary per 64 rows, and every
-//! row is parsed inside those callbacks. `omni_subop_auron_extract_strings()`
-//! is the alternative: the callbacks are C++ functions compiled together with
-//! the kernel, and Rust makes one call per batch.
+//! row is parsed inside those callbacks. `omni_subop_auron_extract_keys()`
+//! is the alternative used by the seam: string columns go through the kernel
+//! with callbacks written in C++, compiled together with it, and fixed-width
+//! columns (integers, dates, timestamps, booleans) are decoded by the C++
+//! side while each row is walked once. Rust makes one call per batch.
 //!
-//! This module is the thin Rust side of that call. It turns the row layout
-//! into the column description the C++ adapter expects, hands over the row
-//! pointers, and wraps the buffers it gets back into arrow arrays without
+//! This module is the thin Rust side of that call. It turns the column types
+//! into the description the C++ adapter expects, hands over the row pointers
+//! and lengths, and wraps the buffers it gets back into arrow arrays without
 //! copying them: each buffer stays where the C++ side allocated it and is
 //! released through `omni_subop_auron_free()` when arrow drops it.
 //!
-//! The Rust callbacks are kept as the reference implementation: the tests
-//! compare both paths against arrow's own decoder, and the benchmark times
-//! them side by side.
+//! The Rust callbacks are kept as the reference implementation for string
+//! columns: the tests compare both paths against arrow's own decoder, and the
+//! benchmark times them side by side.
 
 use std::ffi::c_void;
 use std::os::raw::c_char;
@@ -29,24 +31,70 @@ use arrow_data::ArrayDataBuilder;
 use arrow_schema::DataType;
 
 use omni_subop_sys::{
-    omni_subop_auron_extract_strings, omni_subop_auron_free, OmniSubOpAuronColumn,
-    OMNI_SUBOP_OK,
+    omni_subop_auron_extract_keys, omni_subop_auron_free, OmniSubOpAuronColumn,
+    OmniSubOpAuronColumnSpec, OMNI_SUBOP_OK,
 };
 
 use crate::sink::SinkError;
 
-/* Column descriptions accepted by `extract_strings`, i.e. the values of a
- * `column_specs` entry (OMNI_SUBOP_AURON_STRING32 / STRING64 in the header). */
-/// A string column decoded with 32-bit offsets (`Utf8`, `Binary`).
-pub const STRING32: i32 = 0;
-/// A string column decoded with 64-bit offsets (`LargeUtf8`, `LargeBinary`).
-pub const STRING64: i32 = -1;
+/* Column kinds of the C++ adapter (OMNI_SUBOP_AURON_* in its header). */
+const STRING32: i32 = 0;
+const STRING64: i32 = -1;
+const SIGNED: i32 = 1;
+const UNSIGNED: i32 = 2;
+const BOOL: i32 = 3;
 
 /// Alignment of the buffers the C++ adapter hands out, which is also the
 /// granularity their lengths are rounded up to where the contents allow it.
 const ALIGNMENT: usize = 64;
 
-/// One decoded string column, backed by memory the C++ adapter allocated.
+/// How one column of a grouping key is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// A string column; `wide` selects 64-bit offsets.
+    String { wide: bool },
+    /// An integer of `width` bytes; dates, times and timestamps are stored
+    /// as integers in the rows and use this kind as well. `signed` selects
+    /// the order-preserving transform of signed integers.
+    Integer { width: usize, signed: bool },
+    /// A boolean.
+    Boolean,
+}
+
+impl ColumnKind {
+    fn spec(self) -> OmniSubOpAuronColumnSpec {
+        let (kind, width) = match self {
+            ColumnKind::String { wide } => (if wide { STRING64 } else { STRING32 }, 0),
+            ColumnKind::Integer { width, signed } => (if signed { SIGNED } else { UNSIGNED }, width as i32),
+            ColumnKind::Boolean => (BOOL, 1),
+        };
+        OmniSubOpAuronColumnSpec { kind, width }
+    }
+}
+
+/// How a column of a grouping key is decoded, or `None` for a type the
+/// adapter does not handle (the caller then falls back to arrow).
+pub fn column_kind(data_type: &DataType) -> Option<ColumnKind> {
+    use DataType::*;
+    match data_type {
+        Utf8 | Binary => Some(ColumnKind::String { wide: false }),
+        LargeUtf8 | LargeBinary => Some(ColumnKind::String { wide: true }),
+        Int8 => Some(ColumnKind::Integer { width: 1, signed: true }),
+        Int16 => Some(ColumnKind::Integer { width: 2, signed: true }),
+        Int32 | Date32 | Time32(_) => Some(ColumnKind::Integer { width: 4, signed: true }),
+        Int64 | Date64 | Time64(_) | Timestamp(_, _) | Duration(_) => {
+            Some(ColumnKind::Integer { width: 8, signed: true })
+        }
+        UInt8 => Some(ColumnKind::Integer { width: 1, signed: false }),
+        UInt16 => Some(ColumnKind::Integer { width: 2, signed: false }),
+        UInt32 => Some(ColumnKind::Integer { width: 4, signed: false }),
+        UInt64 => Some(ColumnKind::Integer { width: 8, signed: false }),
+        Boolean => Some(ColumnKind::Boolean),
+        _ => None,
+    }
+}
+
+/// One decoded column, backed by memory the C++ adapter allocated.
 ///
 /// The buffers are handed to arrow one at a time by [`Self::into_array`]; a
 /// buffer that is not handed over is released when this value is dropped.
@@ -54,7 +102,7 @@ pub struct CxxColumn {
     values: Option<NonNull<u8>>,
     values_len: usize,
     offsets: Option<NonNull<u8>>,
-    wide: bool,
+    kind: ColumnKind,
     nulls: Option<NonNull<u8>>,
     num_rows: usize,
     null_count: usize,
@@ -70,7 +118,7 @@ unsafe impl Sync for CxxAllocation {}
 
 impl Drop for CxxAllocation {
     fn drop(&mut self) {
-        // SAFETY: the pointer was returned by `omni_subop_auron_extract_strings`
+        // SAFETY: the pointer was returned by `omni_subop_auron_extract_keys`
         // and is released exactly once, here.
         unsafe { omni_subop_auron_free(self.0.as_ptr().cast::<c_void>()) }
     }
@@ -78,8 +126,12 @@ impl Drop for CxxAllocation {
 
 /// Length of the validity bitmap the C++ adapter allocates for `num_rows` rows.
 fn nulls_len(num_rows: usize) -> usize {
-    let bits = (num_rows + 7) / 8;
-    bits.div_ceil(ALIGNMENT) * ALIGNMENT
+    ((num_rows + 7) / 8).div_ceil(ALIGNMENT) * ALIGNMENT
+}
+
+/// Length of the value bitmap the C++ adapter allocates for `num_rows` booleans.
+fn bits_len(num_rows: usize) -> usize {
+    nulls_len(num_rows)
 }
 
 fn wrap(pointer: NonNull<u8>, len: usize) -> Buffer {
@@ -88,44 +140,52 @@ fn wrap(pointer: NonNull<u8>, len: usize) -> Buffer {
     unsafe { Buffer::from_custom_allocation(pointer, len, Arc::new(CxxAllocation(pointer))) }
 }
 
-/// Calls the C++ adapter for a batch.
+/// Calls the C++ adapter for a batch of grouping keys.
 ///
 /// `rows` holds the arrow-row encodings (a NULL pointer is a row that is null
-/// in every column); `column_specs` describes every column of the row layout
-/// in order: a positive number is a fixed-width column of that many payload
-/// bytes, [`STRING32`] / [`STRING64`] a string column. The result has one
-/// entry per string column, in column order. `Err` carries the status code of
-/// the C++ side and must make the caller fall back.
-pub fn extract_strings(
+/// in every column) and `row_lengths` their lengths in bytes, which bound
+/// every read of a fixed-width value. Keys without a fixed-width column do
+/// not need the lengths and pass an empty slice. `kinds` describes every column of the
+/// key in order. The result has one entry per column, in the same order.
+/// `Err` carries the status code of the C++ side and must make the caller
+/// fall back.
+pub fn extract_keys(
     rows: &[*const c_char],
-    column_specs: &[i32],
+    row_lengths: &[i32],
+    kinds: &[ColumnKind],
     descending: bool,
 ) -> Result<Vec<CxxColumn>, i32> {
     let invalid_arg = || omni_subop_sys::OMNI_SUBOP_ERR_INVALID_ARG as i32;
+    // Keys without a fixed-width column carry no lengths (an empty slice).
+    if !row_lengths.is_empty() && rows.len() != row_lengths.len() {
+        return Err(invalid_arg());
+    }
     let Ok(num_rows) = i32::try_from(rows.len()) else {
         return Err(invalid_arg());
     };
-    let Ok(num_columns) = i32::try_from(column_specs.len()) else {
+    let Ok(num_columns) = i32::try_from(kinds.len()) else {
         return Err(invalid_arg());
     };
-    let wide_flags: Vec<bool> = column_specs
-        .iter()
-        .filter(|&&spec| spec <= 0)
-        .map(|&spec| spec == STRING64)
-        .collect();
+    let specs: Vec<OmniSubOpAuronColumnSpec> = kinds.iter().map(|kind| kind.spec()).collect();
     let mut out: Vec<OmniSubOpAuronColumn> = Vec::new();
-    for _ in 0..wide_flags.len() {
+    for _ in 0..kinds.len() {
         // SAFETY: all fields accept the zero bit pattern.
         out.push(unsafe { std::mem::zeroed() });
     }
-    // SAFETY: `out` has one entry per string column, as the contract requires,
-    // and the slices stay alive for the call. On success every pointer in `out`
+    // SAFETY: `out` has one entry per column, as the contract requires, and
+    // the slices stay alive for the call. On success every pointer in `out`
     // is either NULL or owned by this call.
     let status = unsafe {
-        omni_subop_auron_extract_strings(
+        omni_subop_auron_extract_keys(
             rows.as_ptr(),
+            // All-string keys carry no lengths; the C++ side never reads them.
+            if row_lengths.is_empty() {
+                std::ptr::null()
+            } else {
+                row_lengths.as_ptr()
+            },
             num_rows,
-            column_specs.as_ptr(),
+            specs.as_ptr(),
             num_columns,
             i32::from(descending),
             out.as_mut_ptr(),
@@ -136,12 +196,12 @@ pub fn extract_strings(
     }
     Ok(out
         .into_iter()
-        .zip(wide_flags)
-        .map(|(column, wide)| CxxColumn {
+        .zip(kinds)
+        .map(|(column, &kind)| CxxColumn {
             values: NonNull::new(column.values as *mut u8),
             values_len: column.values_len as usize,
             offsets: NonNull::new(column.offsets as *mut u8),
-            wide,
+            kind,
             nulls: NonNull::new(column.nulls),
             num_rows: column.num_rows as usize,
             null_count: column.null_count as usize,
@@ -160,50 +220,52 @@ impl Drop for CxxColumn {
 }
 
 impl CxxColumn {
-    /// Wraps the column into an arrow array of `data_type`, which must be one
-    /// of `Utf8`, `LargeUtf8`, `Binary`, `LargeBinary` and match the column
-    /// description the adapter was given.
+    /// Wraps the column into an arrow array of `data_type`.
+    ///
+    /// `data_type` must be a type [`column_kind`] maps to the kind this
+    /// column was decoded with; anything else is rejected.
     pub fn into_array(mut self, data_type: &DataType) -> Result<ArrayRef, SinkError> {
-        let wide = match data_type {
-            DataType::Utf8 | DataType::Binary => false,
-            DataType::LargeUtf8 | DataType::LargeBinary => true,
-            other => return Err(SinkError::UnsupportedType(other.clone())),
-        };
-        if wide != self.wide {
+        if column_kind(data_type) != Some(self.kind) {
             return Err(SinkError::UnsupportedType(data_type.clone()));
         }
         if self.num_rows == 0 {
             return Ok(arrow_array::array::new_empty_array(data_type));
         }
-        let width = if wide { 8 } else { 4 };
-        let offsets = wrap(
-            self.offsets.take().expect("a non-empty column has offsets"),
-            (self.num_rows + 1) * width,
-        );
-        // No bytes were decoded: the C++ side does not allocate a buffer then.
-        let values = match self.values.take() {
-            Some(pointer) => wrap(pointer, self.values_len),
-            None => Buffer::from_vec(Vec::<u8>::new()),
+        let width = match self.kind {
+            ColumnKind::String { wide } => if wide { 8 } else { 4 },
+            ColumnKind::Integer { width, .. } => width,
+            ColumnKind::Boolean => 0,
         };
-        let nulls = self
-            .nulls
-            .take()
-            .map(|pointer| wrap(pointer, nulls_len(self.num_rows)));
         // SAFETY: the buffers were filled by the C++ adapter, which drives the
         // same kernel as the Rust sink and checks the same invariants:
-        // `offsets` has `num_rows + 1` monotonically increasing entries ending
-        // at `values.len()`; the validity bitmap has `num_rows` bits (set =
-        // valid) and `null_count` of them cleared; and the bytes are valid
-        // UTF-8 for string types, as they were decoded from rows a
-        // `RowConverter` produced from string columns.
+        // - a string column has `num_rows + 1` monotonically increasing
+        //   offsets ending at `values.len()`, and its bytes are valid UTF-8
+        //   for string types because they were decoded from rows a
+        //   `RowConverter` produced from string columns;
+        // - an integer column has `num_rows * width` bytes in the machine's
+        //   byte order, a boolean column one bit per row;
+        // - every validity bitmap has `num_rows` bits (set = valid) and
+        //   `null_count` of them cleared.
         let data = unsafe {
-            ArrayDataBuilder::new(data_type.clone())
+            let mut builder = ArrayDataBuilder::new(data_type.clone())
                 .len(self.num_rows)
-                .null_count(self.null_count)
-                .null_bit_buffer(nulls)
-                .add_buffer(offsets)
-                .add_buffer(values)
-                .build_unchecked()
+                .null_count(self.null_count);
+            if let Some(offsets) = self.offsets.take() {
+                builder = builder.add_buffer(wrap(offsets, (self.num_rows + 1) * width));
+            }
+            let values = match self.values.take() {
+                Some(pointer) => {
+                    let len = if width == 0 { bits_len(self.num_rows) } else { self.values_len };
+                    wrap(pointer, len)
+                }
+                // No bytes were decoded: the C++ side does not allocate a buffer then.
+                None => Buffer::from_vec(Vec::<u8>::new()),
+            };
+            builder = builder.add_buffer(values);
+            if let Some(nulls) = self.nulls.take() {
+                builder = builder.null_bit_buffer(Some(wrap(nulls, nulls_len(self.num_rows))));
+            }
+            builder.build_unchecked()
         };
         // Debug builds (and so the tests) still pay for the full validation.
         #[cfg(debug_assertions)]

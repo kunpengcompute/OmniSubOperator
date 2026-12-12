@@ -51,7 +51,7 @@ use std::os::raw::{c_char, c_int};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{ArrayRef, Int64Array, StringArray};
+use arrow_array::{ArrayRef, BooleanArray, Date32Array, Int32Array, Int64Array, StringArray};
 use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::DataType;
 
@@ -239,14 +239,12 @@ fn measure_arrow(converter: &RowConverter, keys: &[&[u8]], bytes: u64) -> f64 {
     seconds.0
 }
 
-/// Decodes `columns` string columns of `keys` in one call into the C++ half of
-/// the adapter, which is what the `AggContext` seam does.
-fn convert_all(keys: &[&[u8]], columns: usize) -> Vec<ArrayRef> {
-    let layout = RowLayout::new(vec![ColType::Var; columns], ASCENDING);
+/// Decodes every column of `keys` in one call into the C++ half of the
+/// adapter, which is what the `AggContext` seam does.
+fn convert_all(keys: &[&[u8]], data_types: &[DataType]) -> Vec<ArrayRef> {
+    let layout = RowLayout::from_fields(data_types.iter().cloned(), ASCENDING).expect("layout");
     let session = SubOpSession::try_new(&layout, keys).expect("applicable");
-    session
-        .convert_columns(&vec![DataType::Utf8; columns])
-        .expect("convert columns")
+    session.convert_columns(data_types).expect("convert columns")
 }
 
 /// The reference path: the same session driving the kernel through the Rust
@@ -479,7 +477,7 @@ fn all_string_dataset(name: &str, shape: &str, columns: &[Vec<Option<String>>], 
 
     let arrow = measure_arrow(&converter, &keys, bytes);
     let micro = measure(|| {
-        let decoded = convert_all(&keys, columns.len());
+        let decoded = convert_all(&keys, &vec![DataType::Utf8; columns.len()]);
         black_box(decoded);
     });
     report("micro-op full", micro, batch_rows(), bytes);
@@ -507,21 +505,19 @@ fn all_string_dataset(name: &str, shape: &str, columns: &[Vec<Option<String>>], 
     }
 }
 
-fn mixed_dataset() {
-    println!("mixed_zip5_int64  (string 5B + int64, {} rows)", batch_rows());
-    let strings = string_array(&make(batch_rows(), 1_000, 5, None));
-    let numbers: ArrayRef = Arc::new(Int64Array::from(
-        (0..batch_rows() as i64)
-            .map(|value| Some(value % 9_973))
-            .collect::<Vec<_>>(),
-    ));
-    let converter = RowConverter::new(vec![
-        SortField::new(DataType::Utf8),
-        SortField::new(DataType::Int64),
-    ])
+/// A dataset of arbitrary columns: arrow and the micro-operator both decode
+/// every column, so the two numbers are directly comparable.
+fn key_dataset(name: &str, shape: &str, columns: &[ArrayRef]) {
+    let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
+    let converter = RowConverter::new(
+        data_types
+            .iter()
+            .map(|data_type| SortField::new(data_type.clone()))
+            .collect(),
+    )
     .expect("row converter");
     let rows = converter
-        .convert_columns(&[strings, numbers])
+        .convert_columns(columns)
         .expect("convert columns");
     let (arena, spans) = arena_of(&rows);
     let keys: Vec<&[u8]> = spans
@@ -529,22 +525,18 @@ fn mixed_dataset() {
         .map(|(start, end)| &arena[*start..*end])
         .collect();
 
-    // Arrow decodes both columns here; the micro-operator decodes the string
-    // column and skips the int64 one, so this is not a like for like comparison.
+    println!("{name}  ({shape}, {} rows)", batch_rows());
     let arrow = measure_arrow(&converter, &keys, 0);
-    let layout = RowLayout::new(vec![ColType::Var, ColType::Fixed { width: 8 }], ASCENDING);
     let micro = measure(|| {
-        let session = SubOpSession::try_new(&layout, &keys).expect("applicable");
-        let decoded = session
-            .convert_columns(&[DataType::Utf8])
-            .expect("convert columns");
+        let decoded = convert_all(&keys, &data_types);
         black_box(decoded);
     });
-    report("micro-op (string col)", micro, batch_rows(), 0);
-    println!(
-        "  -> micro-op speed relative to arrow: {:.2}x (string column only; the int64 column still needs a decoder)\n",
-        arrow / micro.0
-    );
+    report("micro-op full", micro, batch_rows(), 0);
+    report_ratio(arrow, micro.0);
+}
+
+fn int64_column(values: Vec<Option<i64>>) -> ArrayRef {
+    Arc::new(Int64Array::from(values))
 }
 
 fn main() {
@@ -582,5 +574,64 @@ fn main() {
         bytes,
     );
 
-    mixed_dataset();
+    // Grouping keys with fixed-width columns: the micro-operator decodes the
+    // integers and dates itself, so both sides decode the same columns.
+    key_dataset(
+        "mixed_zip5_int64",
+        "string 5B + int64",
+        &[
+            string_array(&make(batch_rows(), 1_000, 5, None)),
+            int64_column((0..batch_rows() as i64).map(|value| Some(value % 9_973)).collect()),
+        ],
+    );
+    // The grouping key of TPC-DS q23a's large aggregation.
+    key_dataset(
+        "q23a_key",
+        "string 30B + int64 + date32",
+        &[
+            string_array(&make(batch_rows(), 256, 30, None)),
+            int64_column((0..batch_rows() as i64).map(|value| Some(value)).collect()),
+            Arc::new(Date32Array::from(
+                (0..batch_rows())
+                    .map(|value| (value % 29 != 0).then_some(value as i32 % 2_000))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    );
+    // The grouping key of TPC-DS q67: strings and integers interleaved.
+    key_dataset(
+        "q67_key",
+        "4 strings + 3 int32 + string + int64",
+        &[
+            string_array(&make(batch_rows(), 100, 5, None)),
+            string_array(&make(batch_rows(), 50, 11, None)),
+            string_array(&make(batch_rows(), 20, 20, None)),
+            string_array(&make(batch_rows(), 12, 8, None)),
+            Arc::new(Int32Array::from(
+                (0..batch_rows()).map(|value| Some(1998 + value as i32 % 5)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                (0..batch_rows()).map(|value| Some(1 + value as i32 % 4)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                (0..batch_rows()).map(|value| Some(1 + value as i32 % 12)).collect::<Vec<_>>(),
+            )),
+            string_array(&make(batch_rows(), 30, 6, Some(7))),
+            int64_column((0..batch_rows() as i64).map(|value| (value % 11 != 0).then_some(value)).collect()),
+        ],
+    );
+    // No string column at all.
+    key_dataset(
+        "fixed_only",
+        "int64 + date32 + boolean",
+        &[
+            int64_column((0..batch_rows() as i64).map(|value| Some(value)).collect()),
+            Arc::new(Date32Array::from(
+                (0..batch_rows()).map(|value| Some(value as i32)).collect::<Vec<_>>(),
+            )),
+            Arc::new(BooleanArray::from(
+                (0..batch_rows()).map(|value| value % 3 != 0).collect::<Vec<bool>>(),
+            )),
+        ],
+    );
 }

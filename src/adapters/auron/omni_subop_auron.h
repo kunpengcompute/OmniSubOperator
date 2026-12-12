@@ -10,15 +10,17 @@
  * two callback invocations per 64 rows, and the per-row parsing runs as a
  * plain C++ loop.
  *
- * `omni_subop_auron_extract_strings()` decodes every string column of an
- * arrow-row batch in one call and hands out, per column, the three buffers an
- * arrow string array is made of. The caller wraps them into an arrow array
- * and releases them with `omni_subop_auron_free()`.
+ * `omni_subop_auron_extract_keys()` decodes every column of a grouping key in
+ * one call: string columns through the kernel, fixed-width columns (integers,
+ * dates, timestamps, booleans) directly while each row is walked once. For
+ * every column it hands out the buffers the matching arrow array is made of.
+ * The caller wraps them into arrow arrays and releases them with
+ * `omni_subop_auron_free()`.
  *
  * Rows must come from a `RowConverter` whose sort options are the defaults
  * (ascending, nulls first) or descending with nulls first; `descending`
- * selects between the two. The layout of the grouping key is described by
- * one `column_specs` entry per column.
+ * selects between the two. The layout of the key is described by one
+ * `OmniSubOpAuronColumnSpec` per column, in column order.
  */
 
 #ifndef OMNI_SUBOP_AURON_ADAPTER_H
@@ -32,23 +34,43 @@
 extern "C" {
 #endif
 
-/* Values of a `column_specs` entry. */
+/* Values of the `kind` field of OmniSubOpAuronColumnSpec. */
 /* A string column decoded with 32-bit offsets (arrow Utf8 / Binary). */
 #define OMNI_SUBOP_AURON_STRING32 0
 /* A string column decoded with 64-bit offsets (arrow LargeUtf8 / LargeBinary). */
 #define OMNI_SUBOP_AURON_STRING64 (-1)
-/* A fixed-width column of that many payload bytes (primitives, boolean,
- * fixed-size binary, null): it is skipped. */
+/* A signed integer of `width` bytes (1, 2, 4 or 8). Dates, times and
+ * timestamps are stored in rows as integers and use this kind as well. */
+#define OMNI_SUBOP_AURON_SIGNED 1
+/* An unsigned integer of `width` bytes (1, 2, 4 or 8). */
+#define OMNI_SUBOP_AURON_UNSIGNED 2
+/* A boolean; `width` is 1. */
+#define OMNI_SUBOP_AURON_BOOL 3
 
-/* Decoded output of one string column. Every buffer is aligned to 64 bytes
- * and was allocated by this adapter: release it with `omni_subop_auron_free`. */
+/* How one column of the key is encoded in the rows and decoded. */
+typedef struct OmniSubOpAuronColumnSpec {
+    /* One of the OMNI_SUBOP_AURON_* kind values. */
+    int32_t kind;
+    /* Value bytes per row: 0 for strings, 1 for booleans, the byte count of
+     * the integer for the other kinds. */
+    int32_t width;
+} OmniSubOpAuronColumnSpec;
+
+/* Decoded output of one column. Every buffer is aligned to 64 bytes and was
+ * allocated by this adapter: release it with `omni_subop_auron_free`.
+ *
+ * String columns fill `values`, `offsets` and `nulls`. Fixed-width columns
+ * fill `values` with `num_rows * width` bytes in the machine's byte order
+ * (`offsets` stays NULL); booleans fill it with a bitmap of `num_rows` bits,
+ * set for true, the rest of the last byte being zero. The bytes of a null
+ * row are undefined. */
 typedef struct OmniSubOpAuronColumn {
     /* Decoded bytes of all rows, back to back. NULL when there are none. */
     char *values;
     /* Number of bytes in `values`. */
     uint64_t values_len;
     /* `num_rows + 1` entries, int32_t or int64_t as requested: row i is
-     * `values[offsets[i]..offsets[i + 1]]`. */
+     * `values[offsets[i]..offsets[i + 1]]`. NULL for fixed-width columns. */
     void *offsets;
     /* Arrow validity bitmap (first row in the least significant bit, set bit
      * = valid), `num_rows` bits rounded up to a multiple of 64 bytes. NULL
@@ -61,25 +83,28 @@ typedef struct OmniSubOpAuronColumn {
 } OmniSubOpAuronColumn;
 
 /*
- * Decodes every string column of `num_rows` arrow-row rows.
+ * Decodes every column of `num_rows` grouping keys.
  *
- * `column_specs` has `num_columns` entries describing the columns of the row
- * in order (see the OMNI_SUBOP_AURON_* values above); `rows[i]` holds one
- * encoded row, or NULL for a row that is null in every column. `out` receives
- * one entry per string column, in column order; the entries are zeroed first.
+ * `columns` has `num_columns` entries describing the columns of the key in
+ * order. `rows[i]` holds one encoded row of `row_lengths[i]` bytes, which the
+ * adapter checks before it reads a fixed-width value; a NULL row pointer is a
+ * row that is null in every column. `out` receives one entry per column, in
+ * column order; the entries are zeroed first.
  *
  * On success the output is complete. On an error code nothing in `out` may be
  * used: everything allocated for the call has been released.
  *
  * Returns OMNI_SUBOP_OK, OMNI_SUBOP_ERR_INVALID_ARG for bad arguments (NULL
- * arrays, a negative count, an unknown column spec), OMNI_SUBOP_ERR_ACCESSOR
- * for a row that is not a valid encoding, or OMNI_SUBOP_ERR_SINK_UNSUPPORTED
- * when memory could not be allocated.
+ * arrays, a negative count, an unknown kind or width), OMNI_SUBOP_ERR_ACCESSOR
+ * for a row that is not a valid encoding (including one too short for its
+ * columns), or OMNI_SUBOP_ERR_SINK_UNSUPPORTED when memory could not be
+ * allocated.
  */
-OMNI_SUBOP_API int32_t omni_subop_auron_extract_strings(
+OMNI_SUBOP_API int32_t omni_subop_auron_extract_keys(
         const char *const *rows,
+        const int32_t *row_lengths,
         int32_t num_rows,
-        const int32_t *column_specs,
+        const OmniSubOpAuronColumnSpec *columns,
         int32_t num_columns,
         int32_t descending,
         OmniSubOpAuronColumn *out);

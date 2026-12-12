@@ -2,8 +2,8 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  * Description: benchmark of the Auron adapter entry, per kernel path
  *
- * Drives `omni_subop_auron_extract_strings` itself, i.e. exactly what the
- * Rust session calls, over the datasets of bench_agg_convert.rs. The path
+ * Drives `omni_subop_auron_extract_keys` itself, i.e. exactly what the Rust
+ * session calls, over the datasets of bench_agg_convert.rs. The path
  * through the kernel is selected with OMNI_SUBOP_AURON_KERNEL (single: one
  * kernel call per string column; multi: one call for the whole batch), so
  * the two can be compared on identical rows without Rust in between.
@@ -69,6 +69,7 @@ struct Dataset {
 struct Batch {
     std::vector<uint8_t> arena;
     std::vector<const char *> rows;
+    std::vector<int32_t> row_lengths;
 };
 
 void appendValue(const std::string &value, std::vector<uint8_t> &out)
@@ -110,8 +111,10 @@ Batch makeBatch(const Dataset &dataset, int numRows)
         appendValue(pool[(rng.next() >> 33) % pool.size()], batch.arena);
     }
     batch.rows.reserve(starts.size());
-    for (size_t start : starts) {
-        batch.rows.push_back(reinterpret_cast<const char *>(batch.arena.data() + start));
+    for (size_t i = 0; i < starts.size(); ++i) {
+        const size_t end = i + 1 < starts.size() ? starts[i + 1] : batch.arena.size();
+        batch.rows.push_back(reinterpret_cast<const char *>(batch.arena.data() + starts[i]));
+        batch.row_lengths.push_back(static_cast<int32_t>(end - starts[i]));
     }
     return batch;
 }
@@ -137,7 +140,7 @@ int main()
     const int numRows = envInt("BENCH_ROWS", 65536);
     const int iterations = envInt("BENCH_ITERS", 200);
     const char *mode = std::getenv("OMNI_SUBOP_AURON_KERNEL");
-    const int32_t specs[1] = {OMNI_SUBOP_AURON_STRING32};
+    const OmniSubOpAuronColumnSpec specs[1] = {{OMNI_SUBOP_AURON_STRING32, 0}};
 
     for (const Dataset &dataset : datasets) {
         if (only != nullptr && std::strcmp(only, dataset.name) != 0) {
@@ -149,7 +152,8 @@ int main()
         for (int i = 0; i < iterations + 1; ++i) {
             const auto start = std::chrono::steady_clock::now();
             const int32_t status =
-                    omni_subop_auron_extract_strings(batch.rows.data(), numRows, specs, 1, 0, out);
+                    omni_subop_auron_extract_keys(
+                            batch.rows.data(), batch.row_lengths.data(), numRows, specs, 1, 0, out);
             const double micros =
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
             if (status != OMNI_SUBOP_OK) {

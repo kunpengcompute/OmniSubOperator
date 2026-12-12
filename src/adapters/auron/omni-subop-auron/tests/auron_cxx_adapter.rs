@@ -51,10 +51,6 @@ fn session_for(columns: &[ArrayRef], sort: SortOptions) -> SubOpSession<'static>
     SubOpSession::try_new(layout, rows).expect("applicable")
 }
 
-fn utf8_columns(count: usize) -> Vec<DataType> {
-    vec![DataType::Utf8; count]
-}
-
 fn string_column(values: Vec<Option<String>>) -> ArrayRef {
     let borrowed: Vec<Option<&str>> = values.iter().map(|value| value.as_deref()).collect();
     Arc::new(StringArray::from(borrowed))
@@ -116,21 +112,21 @@ fn assert_same(actual: &ArrayRef, expected: &ArrayRef) {
         DataType::Utf8 => compare!(StringArray),
         DataType::LargeUtf8 => compare!(LargeStringArray),
         DataType::Binary => compare!(BinaryArray),
+        DataType::Int64 => compare!(Int64Array),
+        DataType::Int32 => compare!(Int32Array),
         other => panic!("unexpected output type {other:?}"),
     }
 }
 
-fn round_trip(columns: Vec<ArrayRef>, string_types: &[DataType], descending: bool) {
-    let expected: Vec<&ArrayRef> = columns
-        .iter()
-        .filter(|column| string_types.contains(column.data_type()))
-        .collect();
+/// Every column of the key is decoded and compared with the input.
+fn round_trip(columns: Vec<ArrayRef>, descending: bool) {
+    let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
     let session = session_for(&columns, sort_options(descending));
     let actual = session
-        .convert_columns(string_types)
+        .convert_columns(&data_types)
         .expect("convert columns");
-    assert_eq!(actual.len(), expected.len());
-    for (actual, expected) in actual.iter().zip(expected) {
+    assert_eq!(actual.len(), columns.len());
+    for (actual, expected) in actual.iter().zip(&columns) {
         assert_same(actual, expected);
     }
 }
@@ -139,7 +135,7 @@ fn round_trip(columns: Vec<ArrayRef>, string_types: &[DataType], descending: boo
 fn single_string_column_round_trips() {
     for descending in [false, true] {
         let column = string_column(varied_strings(0));
-        round_trip(vec![column], &[DataType::Utf8], descending);
+        round_trip(vec![column], descending);
     }
 }
 
@@ -151,7 +147,7 @@ fn several_string_columns_round_trip() {
             string_column(varied_strings(5)),
             string_column(varied_strings(11)),
         ];
-        round_trip(columns, &utf8_columns(3), descending);
+        round_trip(columns, descending);
     }
 }
 
@@ -172,7 +168,7 @@ fn string_columns_behind_fixed_width_columns() {
         string_column(strings.clone()),
         string_column(strings),
     ];
-    round_trip(columns, &utf8_columns(3), false);
+    round_trip(columns, false);
 }
 
 #[test]
@@ -192,11 +188,7 @@ fn wide_offsets_and_binary_columns_round_trip() {
             Arc::new(LargeStringArray::from(borrowed)) as ArrayRef
         },
     ];
-    round_trip(
-        columns,
-        &[DataType::Binary, DataType::Utf8, DataType::LargeUtf8],
-        false,
-    );
+    round_trip(columns, false);
 }
 
 #[test]
@@ -206,7 +198,7 @@ fn all_null_column_round_trips() {
         string_column(vec![None; other.len()]),
         string_column(other),
     ];
-    round_trip(columns, &utf8_columns(2), false);
+    round_trip(columns, false);
 }
 
 #[test]
@@ -228,13 +220,17 @@ fn cpp_and_rust_paths_agree() {
         string_column((0..300).map(|_| Some(String::new())).collect()),
     ];
     let session = session_for(&columns, sort_options(false));
+    // The reference path decodes string columns only.
     let expected: Vec<ArrayRef> = (1..4)
         .map(|col| session.convert_column(col, &DataType::Utf8).expect("rust path"))
         .collect();
+    let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
     let actual = session
-        .convert_columns(&utf8_columns(3))
+        .convert_columns(&data_types)
         .expect("c++ path");
-    for (actual, expected) in actual.iter().zip(&expected) {
+    // Column 0 is the int64 key; the string columns follow.
+    assert_same(&actual[0], &columns[0]);
+    for (actual, expected) in actual[1..].iter().zip(&expected) {
         assert_same(actual, expected);
     }
 }

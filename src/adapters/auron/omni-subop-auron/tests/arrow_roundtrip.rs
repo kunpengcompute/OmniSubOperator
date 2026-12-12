@@ -180,12 +180,22 @@ fn binary_and_large_string_offsets() {
 }
 
 #[test]
-fn not_applicable_without_string_column() {
-    let numbers = Arc::new(Int32Array::from(vec![Some(1), Some(2)])) as ArrayRef;
+fn key_of_fixed_width_columns_only_is_served() {
+    // Fixed-width columns are decoded by the C++ half of the adapter, so a
+    // key without any string column does not need the fallback.
+    let numbers = Arc::new(Int32Array::from(vec![Some(1), None, Some(-7)])) as ArrayRef;
     let sort = options(false);
     let rows = encode_rows(std::slice::from_ref(&numbers), sort);
     let layout = layout_for(std::slice::from_ref(&numbers), sort);
-    assert!(SubOpSession::try_new(&layout, &rows).is_none());
+    let session = SubOpSession::try_new(&layout, &rows).expect("applicable");
+    let decoded = session
+        .convert_columns(&[DataType::Int32])
+        .expect("convert columns");
+    let decoded = decoded[0].as_any().downcast_ref::<Int32Array>().expect("int32");
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded.is_null(1), true);
+    assert_eq!(decoded.value(0), 1);
+    assert_eq!(decoded.value(2), -7);
 }
 
 #[test]

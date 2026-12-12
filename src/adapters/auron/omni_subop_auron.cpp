@@ -447,25 +447,243 @@ OmniSubOpStringSink sink_callbacks(ColumnSink &sink)
     return callbacks;
 }
 
-/* Whether every string column is decoded in one kernel call.
- *
- * With several string columns that is clearly faster: the rows are resolved
- * once and each row is walked once for all columns. With a single short
- * string column the per-column call measured a few percent faster (its
- * callbacks do less per row), so it is used for that case.
- *
- * OMNI_SUBOP_AURON_KERNEL=multi or =single forces one path; unset selects by
- * the number of string columns. */
-bool one_pass_kernel(size_t string_columns)
-{
-    static const int forced = [] {
-        const char *mode = std::getenv("OMNI_SUBOP_AURON_KERNEL");
-        return mode == nullptr ? 0 : (std::strcmp(mode, "multi") == 0 ? 1 : -1);
-    }();
-    if (forced != 0) {
-        return forced > 0;
+/* Output of one fixed-width column while the rows are walked. */
+struct FixedColumn {
+    int32_t kind = 0;
+    int32_t width = 0;
+    int32_t num_rows = 0;
+    /* `num_rows * width` bytes, or one bit per row for booleans. */
+    uint8_t *values = nullptr;
+    /* Arrow validity bitmap (bit set = valid), allocated on the first null. */
+    uint8_t *nulls = nullptr;
+    uint32_t null_count = 0;
+
+    /* Marks result row `index` null; false when the bitmap cannot be allocated. */
+    bool mark_null(int32_t index)
+    {
+        if (nulls == nullptr) {
+            const uint64_t bytes = (static_cast<uint64_t>(num_rows) + 7) / 8;
+            nulls = static_cast<uint8_t *>(alloc_aligned(bytes));
+            if (nulls == nullptr) {
+                return false;
+            }
+            std::memset(nulls, 0xff, static_cast<size_t>((bytes + 63) / 64 * 64));
+        }
+        nulls[index / 8] &= static_cast<uint8_t>(~(1u << (index % 8)));
+        ++null_count;
+        return true;
     }
-    return string_columns > 1;
+};
+
+/* Everything the walk of one row needs. */
+struct KeyContext {
+    const OmniSubOpAuronColumnSpec *columns;
+    int32_t num_columns;
+    /* Per column: its index among the string columns, or -1. */
+    const int32_t *string_index_of;
+    /* Per column: its index among the fixed-width columns, or -1. */
+    const int32_t *fixed_index_of;
+    const int32_t *row_lengths;
+    FixedColumn *fixed;
+    int32_t num_fixed;
+};
+
+/* Reads the `width` (1, 2, 4 or 8) big-endian bytes at `p` as a number. The
+ * width is a compile-time constant in each case: a copy of run-time length
+ * would become a call per value, which measured an order of magnitude
+ * slower. */
+inline uint64_t load_fixed(const uint8_t *p, int32_t width)
+{
+    switch (width) {
+        case 1:
+            return p[0];
+        case 2: {
+            uint16_t value;
+            std::memcpy(&value, p, sizeof(value));
+            return value;
+        }
+        case 4: {
+            uint32_t value;
+            std::memcpy(&value, p, sizeof(value));
+            return value;
+        }
+        default: {
+            uint64_t value;
+            std::memcpy(&value, p, sizeof(value));
+            return value;
+        }
+    }
+}
+
+/* Stores the low `width` bytes of `value` in the machine's byte order. */
+inline void store_fixed_value(uint8_t *dst, uint64_t value, int32_t width)
+{
+    switch (width) {
+        case 1:
+            dst[0] = static_cast<uint8_t>(value);
+            return;
+        case 2: {
+            const uint16_t stored = static_cast<uint16_t>(value);
+            std::memcpy(dst, &stored, sizeof(stored));
+            return;
+        }
+        case 4: {
+            const uint32_t stored = static_cast<uint32_t>(value);
+            std::memcpy(dst, &stored, sizeof(stored));
+            return;
+        }
+        default:
+            std::memcpy(dst, &value, sizeof(value));
+            return;
+    }
+}
+
+/* Decodes the fixed-width value stored at `p` (the byte after the flag) into
+ * `column` for result row `row`. */
+template <bool kDescending>
+inline void store_fixed(FixedColumn &column, int32_t row, const uint8_t *p)
+{
+    const int32_t width = column.width;
+    if (column.kind == OMNI_SUBOP_AURON_BOOL) {
+        /* arrow writes 0 or 1 and inverts it for descending order. */
+        const uint8_t value = kDescending ? static_cast<uint8_t>(~*p) : *p;
+        if (value != 0) {
+            column.values[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
+        }
+        return;
+    }
+    /* The encoded bytes are big endian: reverse them into a number. */
+    uint64_t value = __builtin_bswap64(load_fixed(p, width)) >> (64 - width * 8);
+    const uint64_t mask = width == 8 ? ~uint64_t{0} : (uint64_t{1} << (width * 8)) - 1;
+    /* Descending order inverts the value bytes; signed integers have their
+     * top bit toggled to sort correctly. */
+    if (kDescending) {
+        value ^= mask;
+    }
+    if (column.kind == OMNI_SUBOP_AURON_SIGNED) {
+        value ^= uint64_t{1} << (width * 8 - 1);
+    }
+    uint8_t *dst = column.values + static_cast<size_t>(row) * static_cast<size_t>(width);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    const uint64_t stored = __builtin_bswap64(value << (64 - width * 8));
+    std::memcpy(dst, &stored, static_cast<size_t>(width));
+#else
+    store_fixed_value(dst, value, width);
+#endif
+}
+
+/* Walks one row from its first column to its last. String columns are
+ * reported in `cells`, one ref per string column starting at the row's
+ * index, as the kernel's locateRun expects; fixed-width columns are decoded
+ * on the spot. Returns false when the row is not a valid encoding or is too
+ * short for its columns. */
+template <bool kDescending>
+inline bool walk_row(
+        const KeyContext &ctx,
+        const uint8_t *row,
+        int32_t row_length,
+        int32_t row_index,
+        OmniSubOpStringRef *cells)
+{
+    uint32_t position = 0;
+    for (int32_t c = 0; c < ctx.num_columns; ++c) {
+        const OmniSubOpAuronColumnSpec &spec = ctx.columns[c];
+        const int32_t fixed_index = ctx.fixed_index_of[c];
+        if (fixed_index >= 0) {
+            /* The row length bounds every fixed-width read. */
+            if (static_cast<int64_t>(position) + 1 + spec.width > row_length) {
+                return false;
+            }
+            FixedColumn &column = ctx.fixed[fixed_index];
+            /* As in arrow's decoder: a flag of 1 is a value, anything else a null. */
+            if (row[position] == 1) {
+                store_fixed<kDescending>(column, row_index, row + position + 1);
+            } else if (!column.mark_null(row_index)) {
+                return false;
+            }
+            position += 1 + static_cast<uint32_t>(spec.width);
+            continue;
+        }
+
+        OmniSubOpStringRef &ref = cells[static_cast<size_t>(ctx.string_index_of[c])];
+        const uint8_t sentinel = row[position];
+        ref = OmniSubOpStringRef{nullptr, 0, 0, OMNI_SUBOP_STRING_INVALID, 0};
+        if (sentinel == kNullSentinel) {
+            position += 1;
+        } else if (sentinel == invert<kDescending>(kEmptySentinel)) {
+            ref.data = reinterpret_cast<const char *>(row + position);
+            ref.kind = OMNI_SUBOP_STRING_CONTIGUOUS; /* an empty value */
+            position += 1;
+        } else if (sentinel == invert<kDescending>(kNonEmptySentinel)) {
+            uint32_t decoded = 0;
+            const int64_t storage = chain_length<kDescending>(row + position + 1, &decoded);
+            if (storage < 0) {
+                return false;
+            }
+            ref.data = reinterpret_cast<const char *>(row + position + 1);
+            ref.size = decoded;
+            ref.storageSize = static_cast<uint32_t>(storage);
+            ref.kind = OMNI_SUBOP_STRING_BLOCKED;
+            position += 1 + static_cast<uint32_t>(storage);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* locateRun of the multi-column kernel for keys with fixed-width columns:
+ * the kernel hands over a run of rows and their result indexes. */
+template <bool kDescending>
+int32_t key_locate_run(
+        void *ctx,
+        const char *const *rows,
+        const int32_t *indices,
+        int32_t num_rows,
+        int32_t num_columns,
+        OmniSubOpStringRef *out)
+{
+    const KeyContext *keys = static_cast<const KeyContext *>(ctx);
+    for (int32_t k = 0; k < num_rows; ++k) {
+        const int32_t index = indices[k];
+        OmniSubOpStringRef *cells =
+                out + static_cast<size_t>(index) * static_cast<size_t>(num_columns);
+        if (!walk_row<kDescending>(
+                    *keys,
+                    reinterpret_cast<const uint8_t *>(rows[k]),
+                    keys->row_lengths[index],
+                    index,
+                    cells)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Keys without any string column need no kernel: the rows are walked once. */
+template <bool kDescending>
+int32_t decode_fixed_only(const KeyContext &keys, const char *const *rows, int32_t num_rows)
+{
+    for (int32_t i = 0; i < num_rows; ++i) {
+        /* A NULL row pointer is null in every column. */
+        if (rows[i] == nullptr) {
+            for (int32_t f = 0; f < keys.num_fixed; ++f) {
+                if (!keys.fixed[f].mark_null(i)) {
+                    return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+                }
+            }
+            continue;
+        }
+        if (!walk_row<kDescending>(
+                    keys,
+                    reinterpret_cast<const uint8_t *>(rows[i]),
+                    keys.row_lengths[i],
+                    i,
+                    nullptr)) {
+            return OMNI_SUBOP_ERR_ACCESSOR;
+        }
+    }
+    return OMNI_SUBOP_OK;
 }
 
 /* The row layout, as `locate_run` needs it. */
@@ -534,7 +752,8 @@ int32_t extract_one_pass(
         const int32_t *column_specs,
         int32_t num_columns,
         bool is_descending,
-        std::vector<ColumnSink> &sinks)
+        std::vector<ColumnSink> &sinks,
+        KeyContext *keys)
 {
     LocateContext context;
     context.fixed_skip.resize(sinks.size(), 0);
@@ -560,8 +779,14 @@ int32_t extract_one_pass(
     args.rows = rows;
     args.numRows = num_rows;
     args.numColumns = static_cast<int32_t>(sinks.size());
-    args.ctx = &context;
-    args.locateRun = is_descending ? &locate_run<true> : &locate_run<false>;
+    if (keys != nullptr) {
+        /* Fixed-width columns are decoded while the rows are walked. */
+        args.ctx = keys;
+        args.locateRun = is_descending ? &key_locate_run<true> : &key_locate_run<false>;
+    } else {
+        args.ctx = &context;
+        args.locateRun = is_descending ? &locate_run<true> : &locate_run<false>;
+    }
     args.sinks = callbacks.data();
     args.flags = is_descending ? OMNI_SUBOP_FLAG_BLOCKED_DESCENDING : 0;
     const int32_t status = omni_subop_extract_columns_batch(&args, nullptr);
@@ -682,76 +907,178 @@ int32_t extract_per_column_kernel(
 
 } // namespace
 
-extern "C" int32_t omni_subop_auron_extract_strings(
+extern "C" int32_t omni_subop_auron_extract_keys(
         const char *const *rows,
+        const int32_t *row_lengths,
         int32_t num_rows,
-        const int32_t *column_specs,
+        const OmniSubOpAuronColumnSpec *columns,
         int32_t num_columns,
         int32_t descending,
         OmniSubOpAuronColumn *out)
 {
-    if (rows == nullptr || column_specs == nullptr || num_rows < 0 || num_columns < 0) {
+    if (rows == nullptr || num_rows < 0 || num_columns < 0 ||
+        (columns == nullptr && num_columns > 0)) {
         return OMNI_SUBOP_ERR_INVALID_ARG;
     }
     const bool is_descending = descending != 0;
 
-    /* String columns in column order; fixed-width ones are only stepped over. */
+    /* Validate the columns and index them by kind. */
     std::vector<int32_t> string_index_of(static_cast<size_t>(num_columns), -1);
-    std::vector<int32_t> specs;
+    std::vector<int32_t> fixed_index_of(static_cast<size_t>(num_columns), -1);
+    std::vector<ColumnSink> sinks;
+    std::vector<FixedColumn> fixed;
     for (int32_t c = 0; c < num_columns; ++c) {
-        if (column_specs[c] != OMNI_SUBOP_AURON_STRING32 &&
-            column_specs[c] != OMNI_SUBOP_AURON_STRING64 &&
-            column_specs[c] <= 0) {
+        const OmniSubOpAuronColumnSpec &spec = columns[c];
+        if (spec.kind == OMNI_SUBOP_AURON_STRING32 || spec.kind == OMNI_SUBOP_AURON_STRING64) {
+            string_index_of[static_cast<size_t>(c)] = static_cast<int32_t>(sinks.size());
+            ColumnSink sink;
+            sink.num_rows = num_rows;
+            sink.wide = spec.kind == OMNI_SUBOP_AURON_STRING64;
+            sinks.push_back(sink);
+        } else if (spec.kind == OMNI_SUBOP_AURON_SIGNED || spec.kind == OMNI_SUBOP_AURON_UNSIGNED) {
+            if (spec.width != 1 && spec.width != 2 && spec.width != 4 && spec.width != 8) {
+                return OMNI_SUBOP_ERR_INVALID_ARG;
+            }
+            fixed_index_of[static_cast<size_t>(c)] = static_cast<int32_t>(fixed.size());
+            FixedColumn column;
+            column.kind = spec.kind;
+            column.width = spec.width;
+            column.num_rows = num_rows;
+            fixed.push_back(column);
+        } else if (spec.kind == OMNI_SUBOP_AURON_BOOL && spec.width == 1) {
+            fixed_index_of[static_cast<size_t>(c)] = static_cast<int32_t>(fixed.size());
+            FixedColumn column;
+            column.kind = spec.kind;
+            column.width = spec.width;
+            column.num_rows = num_rows;
+            fixed.push_back(column);
+        } else {
             return OMNI_SUBOP_ERR_INVALID_ARG;
         }
-        if (column_specs[c] <= 0) {
-            string_index_of[static_cast<size_t>(c)] = static_cast<int32_t>(specs.size());
-            specs.push_back(column_specs[c]);
-        }
     }
-    const size_t string_columns = specs.size();
-    for (size_t s = 0; s < string_columns; ++s) {
-        out[s] = OmniSubOpAuronColumn{};
-        out[s].num_rows = num_rows;
+
+    /* Fixed-width values are read with the row length as the bound. */
+    if (!fixed.empty() && row_lengths == nullptr) {
+        return OMNI_SUBOP_ERR_INVALID_ARG;
     }
-    if (num_rows == 0 || string_columns == 0) {
+
+    for (int32_t c = 0; c < num_columns; ++c) {
+        out[c] = OmniSubOpAuronColumn{};
+        out[c].num_rows = num_rows;
+    }
+    if (num_rows == 0 || num_columns == 0) {
         return OMNI_SUBOP_OK;
     }
 
-    /* Output buffers first, so nothing below can fail after the kernel ran
-     * except the kernel itself. */
-    std::vector<ColumnSink> sinks(string_columns);
-    for (size_t s = 0; s < string_columns; ++s) {
-        ColumnSink &sink = sinks[s];
-        sink.num_rows = num_rows;
-        sink.wide = specs[s] == OMNI_SUBOP_AURON_STRING64;
+    /* Output buffers first, so nothing below can fail after a row was read
+     * except the reading itself. */
+    const auto release_all = [&]() {
+        release(sinks);
+        for (FixedColumn &column : fixed) {
+            std::free(column.values);
+            std::free(column.nulls);
+            column.values = nullptr;
+            column.nulls = nullptr;
+        }
+    };
+    for (ColumnSink &sink : sinks) {
         const uint64_t width = sink.wide ? 8 : 4;
         sink.offsets = alloc_aligned((static_cast<uint64_t>(num_rows) + 1) * width);
         if (sink.offsets == nullptr) {
-            release(sinks);
+            release_all();
+            return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+        }
+    }
+    for (FixedColumn &column : fixed) {
+        if (column.kind == OMNI_SUBOP_AURON_BOOL) {
+            /* One bit per row, rounded up like every buffer here; false is 0. */
+            const uint64_t bytes = ((static_cast<uint64_t>(num_rows) + 7) / 8 + 63) / 64 * 64;
+            column.values = static_cast<uint8_t *>(alloc_aligned(bytes));
+            if (column.values != nullptr) {
+                std::memset(column.values, 0, static_cast<size_t>(bytes));
+            }
+        } else {
+            column.values = static_cast<uint8_t *>(
+                    alloc_aligned(static_cast<uint64_t>(num_rows) * static_cast<uint64_t>(column.width)));
+        }
+        if (column.values == nullptr) {
+            release_all();
             return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
         }
     }
 
-    const int32_t status = one_pass_kernel(string_columns)
-            ? extract_one_pass(
-                      rows, num_rows, column_specs, num_columns,
-                      is_descending, sinks)
-            : extract_per_column_kernel(
-                      rows, num_rows, column_specs, num_columns,
-                      string_index_of, is_descending, sinks);
+    /* A NULL row pointer is null in every column. The kernel never hands such
+     * rows to the callback, so their fixed-width columns are marked here; keys
+     * without a string column mark them in their own walk instead. */
+    for (int32_t i = 0; !sinks.empty() && i < num_rows; ++i) {
+        if (rows[i] != nullptr) {
+            continue;
+        }
+        for (FixedColumn &column : fixed) {
+            if (!column.mark_null(i)) {
+                release_all();
+                return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+            }
+        }
+    }
+
+    KeyContext keys;
+    keys.columns = columns;
+    keys.num_columns = num_columns;
+    keys.string_index_of = string_index_of.data();
+    keys.fixed_index_of = fixed_index_of.data();
+    keys.row_lengths = row_lengths;
+    keys.fixed = fixed.data();
+    keys.num_fixed = static_cast<int32_t>(fixed.size());
+
+    int32_t status = OMNI_SUBOP_OK;
+    if (sinks.empty()) {
+        status = is_descending ? decode_fixed_only<true>(keys, rows, num_rows)
+                               : decode_fixed_only<false>(keys, rows, num_rows);
+    } else if (fixed.empty() && sinks.size() == 1) {
+        /* A single string column and nothing else: the per-column path. */
+        const int32_t specs[1] = {columns[0].kind};
+        status = extract_per_column_kernel(
+                rows, num_rows, specs, 1, string_index_of, is_descending, sinks);
+    } else {
+        /* `column_specs` of the per-column helpers: a positive entry is a
+         * fixed-width column of that many bytes, which the walk skips or
+         * decodes depending on `keys`. */
+        std::vector<int32_t> specs;
+        for (int32_t c = 0; c < num_columns; ++c) {
+            specs.push_back(columns[c].kind <= 0 ? columns[c].kind : columns[c].width);
+        }
+        status = extract_one_pass(
+                rows, num_rows, specs.data(), num_columns, is_descending, sinks,
+                fixed.empty() ? nullptr : &keys);
+    }
     if (status != OMNI_SUBOP_OK) {
-        release(sinks);
+        release_all();
         return status;
     }
-    for (size_t s = 0; s < string_columns; ++s) {
-        const ColumnSink &sink = sinks[s];
-        OmniSubOpAuronColumn &column = out[s];
-        column.values = sink.values;
-        column.values_len = sink.values_len;
-        column.offsets = sink.offsets;
-        column.nulls = sink.nulls;
-        column.null_count = sink.null_count;
+
+    for (int32_t c = 0; c < num_columns; ++c) {
+        OmniSubOpAuronColumn &column = out[c];
+        const int32_t string_index = string_index_of[static_cast<size_t>(c)];
+        if (string_index >= 0) {
+            const ColumnSink &sink = sinks[static_cast<size_t>(string_index)];
+            column.values = sink.values;
+            column.values_len = sink.values_len;
+            column.offsets = sink.offsets;
+            column.nulls = sink.nulls;
+            column.null_count = sink.null_count;
+        } else {
+            FixedColumn &decoded = fixed[static_cast<size_t>(fixed_index_of[static_cast<size_t>(c)])];
+            if (decoded.kind == OMNI_SUBOP_AURON_BOOL) {
+                column.values = reinterpret_cast<char *>(decoded.values);
+                column.values_len = ((static_cast<uint64_t>(num_rows) + 7) / 8 + 63) / 64 * 64;
+            } else {
+                column.values = reinterpret_cast<char *>(decoded.values);
+                column.values_len = static_cast<uint64_t>(num_rows) * static_cast<uint64_t>(decoded.width);
+            }
+            column.nulls = decoded.nulls;
+            column.null_count = decoded.null_count;
+        }
     }
     return OMNI_SUBOP_OK;
 }

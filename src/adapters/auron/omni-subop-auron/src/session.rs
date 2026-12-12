@@ -37,8 +37,8 @@ pub enum SubOpError {
     /// The C++ half of the adapter rejected the batch; the status code of the
     /// C++ side is kept for the log.
     Adapter(i32),
-    /// `data_types` does not list exactly the string columns of the layout,
-    /// or the layout contains a column the C++ adapter cannot step over.
+    /// `data_types` does not list exactly the columns of the layout, or one
+    /// of them is of a type the C++ adapter does not decode.
     UnsupportedLayout,
     /// The rows were encoded with "nulls last" sort options, which the C++
     /// half of the adapter does not read.
@@ -69,6 +69,9 @@ impl std::error::Error for SubOpError {}
 pub struct SubOpSession<'a> {
     layout: &'a RowLayout,
     rows: Vec<*const c_char>,
+    /// Length in bytes of every row, built only when the key has a
+    /// fixed-width column: the C++ adapter checks them before it reads one.
+    row_lengths: Vec<i32>,
 }
 
 impl<'a> SubOpSession<'a> {
@@ -76,17 +79,29 @@ impl<'a> SubOpSession<'a> {
     ///
     /// `keys` are the arrow-row encodings of the grouping keys; they must stay
     /// alive for as long as the session is used (the session only keeps raw
-    /// pointers, exactly like the C adapters).
+    /// pointers, exactly like the C adapters). Returns `None` when the batch
+    /// is not worth converting, or when a row is too long for the C++ side.
     pub fn try_new(layout: &'a RowLayout, keys: &'a [impl AsRef<[u8]>]) -> Option<Self> {
         if keys.is_empty() || !crate::applicable(layout) {
             return None;
         }
+        let rows = keys
+            .iter()
+            .map(|key| key.as_ref().as_ptr() as *const c_char)
+            .collect();
+        // Only keys with a fixed-width column need the row lengths; building
+        // them costs a pass over the rows, which all-string keys do not pay.
+        let row_lengths = if layout.cols().iter().any(|col| *col != ColType::Var) {
+            keys.iter()
+                .map(|key| i32::try_from(key.as_ref().len()).ok())
+                .collect::<Option<Vec<i32>>>()?
+        } else {
+            Vec::new()
+        };
         Some(Self {
             layout,
-            rows: keys
-                .iter()
-                .map(|key| key.as_ref().as_ptr() as *const c_char)
-                .collect(),
+            rows,
+            row_lengths,
         })
     }
 
@@ -98,54 +113,40 @@ impl<'a> SubOpSession<'a> {
         self.layout
     }
 
-    /// Decodes every string column of the batch in one call and returns their
-    /// arrow arrays, in column order. This is the path the seam uses.
+    /// Decodes every column of the batch in one call and returns their arrow
+    /// arrays, in column order. This is the path the seam uses.
     ///
-    /// The parsing runs in the C++ half of the adapter (see [`crate::cxx`]),
-    /// which drives the same kernel with callbacks compiled next to it; string
-    /// columns that follow another string column are located in one walk over
-    /// the rows instead of once per column.
+    /// The string columns go through the kernel with the callbacks written in
+    /// C++ (see [`crate::cxx`]); fixed-width columns such as integers and
+    /// dates are decoded by the C++ side while each row is walked once.
     ///
-    /// `data_types` lists the string columns in column order; each selects
-    /// `Utf8`/`LargeUtf8`/`Binary`/`LargeBinary` for its column. The arrays
-    /// borrow the buffers the C++ side filled, nothing is copied.
+    /// `data_types` lists every column of the grouping key in column order.
+    /// Each one selects how the column is decoded: `Utf8`/`LargeUtf8`/
+    /// `Binary`/`LargeBinary` for string columns, and an integer, date, time,
+    /// timestamp or boolean type for the others. The arrays borrow the
+    /// buffers the C++ side filled, nothing is copied.
     pub fn convert_columns(&self, data_types: &[DataType]) -> Result<Vec<ArrayRef>, SubOpError> {
-        // The C++ adapter reads the value sentinels the way a converter with
-        // "nulls first" writes them.
+        // The rows were encoded with "nulls first" sort options as far as the
+        // string columns are concerned.
         if !self.layout.sort().nulls_first {
             return Err(SubOpError::UnsupportedSortOptions);
         }
-        let mut specs: Vec<i32> = Vec::with_capacity(self.layout.len());
-        let mut string_types = data_types.iter();
-        for col in self.layout.cols() {
-            match *col {
-                // A fixed-width column occupies its payload plus one sentinel.
-                // A width of zero (the Null type) has no encoding of its own
-                // in the column description, so it falls back.
-                ColType::Fixed { width } => match i32::try_from(width) {
-                    Ok(width) if width > 0 => specs.push(width),
-                    _ => return Err(SubOpError::UnsupportedLayout),
-                },
-                ColType::Var => {
-                    let wide = match string_types.next() {
-                        Some(DataType::LargeUtf8 | DataType::LargeBinary) => true,
-                        Some(DataType::Utf8 | DataType::Binary) => false,
-                        Some(other) => {
-                            return Err(SubOpError::Sink(SinkError::UnsupportedType(
-                                other.clone(),
-                            )))
-                        }
-                        None => return Err(SubOpError::UnsupportedLayout),
-                    };
-                    specs.push(if wide { crate::cxx::STRING64 } else { crate::cxx::STRING32 });
-                }
-            }
-        }
-        if string_types.next().is_some() {
+        if data_types.len() != self.layout.cols().len() {
             return Err(SubOpError::UnsupportedLayout);
         }
-        let columns = crate::cxx::extract_strings(&self.rows, &specs, self.layout.sort().descending)
-            .map_err(SubOpError::Adapter)?;
+        let kinds: Vec<crate::cxx::ColumnKind> = data_types
+            .iter()
+            .map(|data_type| {
+                crate::cxx::column_kind(data_type).ok_or(SubOpError::UnsupportedLayout)
+            })
+            .collect::<Result<_, _>>()?;
+        let columns = crate::cxx::extract_keys(
+            &self.rows,
+            &self.row_lengths,
+            &kinds,
+            self.layout.sort().descending,
+        )
+        .map_err(SubOpError::Adapter)?;
         columns
             .into_iter()
             .zip(data_types)
@@ -158,7 +159,8 @@ impl<'a> SubOpSession<'a> {
     ///
     /// This drives the kernel through the Rust callbacks ([`crate::accessor`],
     /// [`crate::sink`]); it is kept as the reference implementation that the
-    /// tests and the benchmark compare against [`Self::convert_columns`].
+    /// tests and the benchmark compare against [`Self::convert_columns`]. It
+    /// only decodes string columns and only steps over fixed-width ones.
     pub fn convert_column(
         &self,
         col: usize,

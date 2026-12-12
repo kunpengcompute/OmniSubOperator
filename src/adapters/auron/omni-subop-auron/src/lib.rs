@@ -11,11 +11,13 @@
 //! * [`sink`] (feature `arrow`) - the other direction: writes the kernel's
 //!   output into arrow builders.
 //!
-//! The callbacks also exist in C++ ([`cxx`]): `omni_subop_auron_extract_strings`
-//! is compiled together with the kernel and decodes every string column of a
-//! batch in one call from Rust, which is the path the seam uses
-//! (`SubOpSession::convert_columns`). The Rust callbacks above are kept as the
-//! reference implementation.
+//! The callbacks also exist in C++ ([`cxx`]): `omni_subop_auron_extract_keys`
+//! is compiled together with the kernel and decodes every column of a batch
+//! in one call from Rust, which is the path the seam uses
+//! (`SubOpSession::convert_columns`). String columns go through the kernel;
+//! fixed-width columns such as integers and dates are decoded by the C++ side
+//! while each row is walked once. The Rust callbacks above are kept as the
+//! reference implementation for string columns.
 //!
 //! What is *not* here on purpose: the seam itself. `AggContext` lives in the
 //! Auron repository and only calls
@@ -38,18 +40,21 @@ pub use accessor::Accessor;
 pub use row_format::{BlockedSpan, ColType, RowError, RowLayout, Sort, VarLoc, VarValue};
 
 #[cfg(feature = "arrow")]
+pub use cxx::{column_kind, ColumnKind};
+#[cfg(feature = "arrow")]
 pub use session::{SubOpError, SubOpSession};
 #[cfg(feature = "arrow")]
 pub use sink::{ArrowStringSink, SinkError};
 
 /// Whether the micro-operator can serve a grouping-key layout.
 ///
-/// The kernel handles string columns; a layout with no variable-length column
-/// has nothing to accelerate, and the caller must fall back to
-/// `RowConverter::convert_rows` (which is also the fallback for every runtime
-/// error).
+/// String columns are decoded through the kernel and fixed-width columns by
+/// the C++ half of the adapter, so every layout with at least one column can
+/// be served; whether each column's type is handled is checked per call by
+/// [`column_kind`] (the caller then falls back to `RowConverter::convert_rows`,
+/// which is also the fallback for every runtime error).
 pub fn applicable(layout: &RowLayout) -> bool {
-    layout.first_var_column().is_some()
+    !layout.is_empty()
 }
 
 /// Re-exported so the seam does not have to depend on the FFI crate directly.
@@ -82,9 +87,11 @@ mod tests {
             vec![ColType::Fixed { width: 4 }, ColType::Var],
             sort
         )));
-        assert!(!applicable(&RowLayout::new(
+        // Keys made of fixed-width columns only are served as well.
+        assert!(applicable(&RowLayout::new(
             vec![ColType::Fixed { width: 4 }],
             sort
         )));
+        assert!(!applicable(&RowLayout::new(vec![], sort)));
     }
 }
