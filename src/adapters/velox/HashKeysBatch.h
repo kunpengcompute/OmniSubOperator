@@ -75,6 +75,17 @@ struct ColumnFormScratch {
     /* For complex columns: PER-COLUMN pre-hashed u64 arrays (same aliasing
      * constraint as varlen_refs). */
     std::vector<std::vector<uint64_t>> prehashed;
+    /* For null-bearing columns: PER-COLUMN materialized null bitmaps in the
+     * C ABI polarity (1 = null). Velox nulls are validity bits (1 = valid —
+     * common/base/Nulls.h: kNull = false, isBitNull = clear bit) and their
+     * bit indexing varies by mapping form (constant reads bit 0; a
+     * dictionary without extra nulls indexes the base position), so the
+     * engine bitmap can never be passed through raw — translate row by row
+     * via isNullAt into this buffer (2026-12 review: the raw passthrough
+     * hashed every valid row with the null pattern and every real NULL by
+     * garbage value bytes, so build-side (row form) and probe-side (column
+     * form) hashes disagreed for the same key). */
+    std::vector<std::vector<uint8_t>> null_bits;
     /* KeyColumn array (owned here to keep pointers alive) */
     std::vector<OmniSubOpKeyColumn> columns;
 };
@@ -115,6 +126,7 @@ inline bool FillKeyColumns(
     scratch.columns.assign(numKeys, OmniSubOpKeyColumn{});
     scratch.varlen_refs.resize(numKeys);
     scratch.prehashed.resize(numKeys);
+    scratch.null_bits.resize(numKeys);
     /* Sparse selection: the varlen/pre-hash expansion loops skip
      * unselected rows below (the kernel only reads selected rows via
      * active_rows; expanding the skipped slots is wasted work). */
@@ -202,14 +214,44 @@ inline bool FillKeyColumns(
             }
         }
 
-        /* Null bitmap (velox null bits: 1 = null, matches the C ABI).
-         * nulls() MUST be called with the same rows argument decode() used
-         * (velox asserts partialRowsDecoded_ == (rows != nullptr)); pass the
-         * hook's SelectivityVector through. nulls() is non-const, hence the
-         * const_cast (same as opDev's buildXXHashColumnInfos). */
+        /* Null bitmap: translate velox VALIDITY bits into the C ABI's
+         * 1 = null bits — the engine bitmap must never pass through raw.
+         * Velox: 1 = valid (common/base/Nulls.h declares the polarity —
+         * kNull = false, isBitNull = clear bit, setNull = clearBit); ABI:
+         * 1 = null. The bits are also indexed differently per mapping form
+         * (constant reads bit 0; a dictionary without extra nulls indexes
+         * the base position), so materialize row by row via isNullAt —
+         * every form lands in the same row-indexed ABI layout.
+         * nulls() MUST still be called with the same rows argument decode()
+         * used (velox asserts partialRowsDecoded_ == (rows != nullptr)); it
+         * also triggers velox's lazy null materialization for those rows,
+         * which isNullAt below reads. nulls() is non-const, hence the
+         * const_cast (same as opDev's buildXXHashColumnInfos). Unselected
+         * rows keep bit 0 (valid): the kernel only reads nulls of active
+         * rows. */
         if (d.mayHaveNulls()) {
-            c.nulls = reinterpret_cast<const uint8_t*>(
-                const_cast<facebook::velox::DecodedVector&>(d).nulls(&rows));
+            const_cast<facebook::velox::DecodedVector&>(d).nulls(&rows);
+            auto& bits = scratch.null_bits[i];
+            bits.assign((static_cast<size_t>(rowsNum) + 7) >> 3, 0);
+            if (sparseRows) {
+                for (int32_t r = 0; r < rowsNum; ++r) {
+                    if (!rows.isValid(r)) {
+                        continue;
+                    }
+                    if (d.isNullAt(r)) {
+                        bits[static_cast<size_t>(r) >> 3] |=
+                            static_cast<uint8_t>(1u << (r & 7));
+                    }
+                }
+            } else {
+                for (int32_t r = 0; r < rowsNum; ++r) {
+                    if (d.isNullAt(r)) {
+                        bits[static_cast<size_t>(r) >> 3] |=
+                            static_cast<uint8_t>(1u << (r & 7));
+                    }
+                }
+            }
+            c.nulls = bits.data();
             c.has_nulls = 1;
         }
     }

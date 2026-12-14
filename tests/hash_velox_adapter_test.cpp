@@ -9,6 +9,13 @@
  * (key space 60M -> ~6K, quadratic probe piles). Kernel-only tests never
  * exercised FillKeyColumns, which is why the bug escaped.
  *
+ * Also catches the null-bit polarity bug class (2026-12 review): velox
+ * nulls are VALIDITY bits (1 = valid, 0 = null — common/base/Nulls.h
+ * kNull = false) while the C ABI wants 1 = null; the raw passthrough
+ * hashed every valid row with the null pattern (all valid keys -> one
+ * hash) and real NULLs by garbage value bytes. Scenarios E/F/G pin the
+ * translation with real null-bearing velox vectors.
+ *
  * Assertions per test:
  *   1. per-column values pointers are DISTINCT (the literal regression)
  *   2. hashes from adapter-built KeyColumn[] equal a hand-built reference
@@ -21,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -71,6 +79,41 @@ VectorPtr makeIntVector(memory::MemoryPool* pool,
     auto* flat = vec->as<FlatVector<int32_t>>();
     for (vector_size_t i = 0; i < (vector_size_t)values.size(); ++i) {
         flat->set(i, values[i]);
+    }
+    return vec;
+}
+
+/* Nullable variants: real velox vectors with actual nulls, so decoded
+ * vectors carry a genuine velox nulls bitmap (validity bits: 1 = valid,
+ * 0 = null — the polarity the 2026-12 review caught the adapter
+ * mis-translating; every earlier scenario used nulls-free vectors and
+ * never exercised the nulls() path). */
+VectorPtr makeNullableIntVector(
+    memory::MemoryPool* pool,
+    const std::vector<std::optional<int32_t>>& values) {
+    auto vec = BaseVector::create(INTEGER(), (vector_size_t)values.size(), pool);
+    auto* flat = vec->as<FlatVector<int32_t>>();
+    for (vector_size_t i = 0; i < (vector_size_t)values.size(); ++i) {
+        if (values[i].has_value()) {
+            flat->set(i, *values[i]);
+        } else {
+            flat->setNull(i, true);
+        }
+    }
+    return vec;
+}
+
+VectorPtr makeNullableStringVector(
+    memory::MemoryPool* pool,
+    const std::vector<std::optional<std::string>>& values) {
+    auto vec = BaseVector::create(VARCHAR(), (vector_size_t)values.size(), pool);
+    auto* flat = vec->as<FlatVector<StringView>>();
+    for (vector_size_t i = 0; i < (vector_size_t)values.size(); ++i) {
+        if (values[i].has_value()) {
+            flat->set(i, StringView(values[i]->data(), values[i]->size()));
+        } else {
+            flat->setNull(i, true);
+        }
     }
     return vec;
 }
@@ -275,6 +318,220 @@ void runSparseScenario(memory::MemoryPool* pool) {
     }
 }
 
+/* Null-bit polarity regression (2026-12 review: FillKeyColumns passed
+ * velox VALIDITY bits — 1 = valid, 0 = null, common/base/Nulls.h kNull =
+ * false — straight into the kernel's 1 = null ABI bitmap, so every valid
+ * row was hashed with the null pattern ([0][zeros]: identical hash for
+ * ALL valid keys) while real NULLs hashed garbage value bytes). Batch
+ * shape [42, NULL, 17]: the materialized bitmap must carry a set bit ONLY
+ * on the real NULL row, hashes must equal a hand-built 1 = null
+ * reference, and distinct valid keys must hash differently. */
+void runNullPolarityScenario(memory::MemoryPool* pool) {
+    const int32_t rows = 3;
+    const std::vector<std::optional<int32_t>> ints{42, std::nullopt, 17};
+
+    SelectivityVector sel(rows, true);
+    std::vector<std::unique_ptr<VectorHasher>> hashers;
+    std::vector<VectorPtr> inputs;
+    hashers.push_back(VectorHasher::create(INTEGER(), (column_index_t)0));
+    inputs.push_back(makeNullableIntVector(pool, ints));
+    hashers.back()->decode(*inputs.back(), sel);
+
+    ColumnFormScratch scratch;
+    OmniSubOpCombine combine = OMNI_SUBOP_COMBINE_PACK_FIXED;
+    ADAPTER_CHECK(FillKeyColumns(hashers, sel, scratch, combine),
+                  "null-polarity: FillKeyColumns returned false");
+    ADAPTER_CHECK(combine == OMNI_SUBOP_COMBINE_PACK_FIXED,
+                  "null-polarity: combine=%d (expected PACK_FIXED)",
+                  (int)combine);
+
+    /* 1. Polarity of the materialized bitmap per the C ABI (1 = null):
+     * only the real NULL row may carry a set bit. With the old raw
+     * passthrough the VALID rows carried the bits (velox 1 = valid). */
+    const auto& col = scratch.columns[0];
+    ADAPTER_CHECK(col.has_nulls == 1 && col.nulls != nullptr,
+                  "null-polarity: nulls not propagated (has_nulls=%d)",
+                  (int)col.has_nulls);
+    for (int32_t r = 0; r < rows; ++r) {
+        const int bit = (col.nulls[r >> 3] >> (r & 7)) & 1;
+        ADAPTER_CHECK(bit == (r == 1),
+                      "null-polarity: row %d null bit=%d expected %d — velox "
+                      "validity bits leaked into the 1=null ABI bitmap",
+                      (int)r, bit, r == 1 ? 1 : 0);
+    }
+
+    /* 2. Valid rows hash by value, the NULL row takes the null pattern —
+     * both must equal a hand-built reference with 1 = null bits. */
+    std::vector<int32_t> rawValues{42, 0, 17}; /* NULL slot value unused */
+    std::vector<uint8_t> refNulls{0x02};       /* 1 = null: row 1 */
+    OmniSubOpKeyColumn ref{};
+    ref.col_type = OMNI_SUBOP_COL_FIXED;
+    ref.element_size = 4;
+    ref.layout = OMNI_SUBOP_KEY_FLAT;
+    ref.values = rawValues.data();
+    ref.nulls = refNulls.data();
+    ref.has_nulls = 1;
+
+    std::vector<uint64_t> adapterHashes(rows, 0), refHashes(rows, 0);
+    hashWithKernel(scratch.columns.data(), 1, rows, adapterHashes);
+    hashWithKernel(&ref, 1, rows, refHashes);
+    for (int32_t r = 0; r < rows; ++r) {
+        ADAPTER_CHECK(adapterHashes[r] == refHashes[r],
+                      "null-polarity: row %d adapter hash %016llx != "
+                      "reference %016llx",
+                      (int)r, (unsigned long long)adapterHashes[r],
+                      (unsigned long long)refHashes[r]);
+    }
+
+    /* 3. The literal failure mode: with the inverted bitmap the two valid
+     * keys got the SAME null-pattern hash — distinct keys must differ. */
+    ADAPTER_CHECK(adapterHashes[0] != adapterHashes[2],
+                  "null-polarity: distinct keys 42 and 17 hashed identically "
+                  "(null-pattern collapse)");
+}
+
+/* PER_COLUMN null treatment: a NULL in a varlen key column must take the
+ * kernel's null branch (OMNI_SUBOP_NULL_COLUMN_HASH), not a hash of the
+ * slot's arbitrary descriptor bytes. */
+void runVarlenNullScenario(memory::MemoryPool* pool) {
+    const int32_t rows = 3;
+    const std::vector<std::optional<std::string>> strs{"aa", std::nullopt,
+                                                       "bb"};
+    const std::vector<int32_t> ints{7, 8, 9};
+
+    SelectivityVector sel(rows, true);
+    std::vector<std::unique_ptr<VectorHasher>> hashers;
+    std::vector<VectorPtr> inputs;
+    hashers.push_back(VectorHasher::create(VARCHAR(), (column_index_t)0));
+    inputs.push_back(makeNullableStringVector(pool, strs));
+    hashers.back()->decode(*inputs.back(), sel);
+    hashers.push_back(VectorHasher::create(INTEGER(), (column_index_t)1));
+    inputs.push_back(makeIntVector(pool, ints));
+    hashers.back()->decode(*inputs.back(), sel);
+
+    ColumnFormScratch scratch;
+    OmniSubOpCombine combine = OMNI_SUBOP_COMBINE_PACK_FIXED;
+    ADAPTER_CHECK(FillKeyColumns(hashers, sel, scratch, combine),
+                  "varlen-null: FillKeyColumns returned false");
+    ADAPTER_CHECK(combine == OMNI_SUBOP_COMBINE_PER_COLUMN,
+                  "varlen-null: combine=%d (expected PER_COLUMN)",
+                  (int)combine);
+
+    const auto& strCol = scratch.columns[0];
+    ADAPTER_CHECK(strCol.has_nulls == 1 && strCol.nulls != nullptr,
+                  "varlen-null: varchar nulls not propagated");
+    for (int32_t r = 0; r < rows; ++r) {
+        const int bit = (strCol.nulls[r >> 3] >> (r & 7)) & 1;
+        ADAPTER_CHECK(bit == (r == 1),
+                      "varlen-null: varchar row %d null bit=%d expected %d",
+                      (int)r, bit, r == 1 ? 1 : 0);
+    }
+    ADAPTER_CHECK(scratch.columns[1].has_nulls == 0,
+                  "varlen-null: null-free INTEGER column reported has_nulls=1");
+
+    /* Reference: PER_COLUMN, 1 = null bits on the VARCHAR column; the NULL
+     * row's descriptor is irrelevant (the kernel null-checks first). */
+    std::vector<OmniSubOpStringRef> refRefs(rows);
+    for (int32_t r = 0; r < rows; ++r) {
+        if (r == 1) {
+            refRefs[r].data = "";
+            refRefs[r].size = 0;
+        } else {
+            refRefs[r].data = strs[r]->data();
+            refRefs[r].size = (uint32_t)strs[r]->size();
+        }
+    }
+    std::vector<uint8_t> refNulls{0x02};
+    std::vector<OmniSubOpKeyColumn> ref(2);
+    ref[0].col_type = OMNI_SUBOP_COL_VARLEN;
+    ref[0].element_size = 0;
+    ref[0].layout = OMNI_SUBOP_KEY_FLAT;
+    ref[0].values = refRefs.data();
+    ref[0].nulls = refNulls.data();
+    ref[0].has_nulls = 1;
+    ref[1].col_type = OMNI_SUBOP_COL_FIXED;
+    ref[1].element_size = 4;
+    ref[1].layout = OMNI_SUBOP_KEY_FLAT;
+    ref[1].values = ints.data();
+    ref[1].nulls = nullptr;
+    ref[1].has_nulls = 0;
+
+    std::vector<uint64_t> adapterHashes(rows, 0), refHashes(rows, 0);
+    hashWithKernel(scratch.columns.data(), 2, rows, adapterHashes);
+    hashWithKernel(ref.data(), 2, rows, refHashes);
+    for (int32_t r = 0; r < rows; ++r) {
+        ADAPTER_CHECK(adapterHashes[r] == refHashes[r],
+                      "varlen-null: row %d adapter hash %016llx != reference "
+                      "%016llx",
+                      (int)r, (unsigned long long)adapterHashes[r],
+                      (unsigned long long)refHashes[r]);
+    }
+    ADAPTER_CHECK(adapterHashes[0] != adapterHashes[2],
+                  "varlen-null: distinct keys hashed identically "
+                  "(null-pattern collapse)");
+}
+
+/* The review's sparse probe shape: deselectRowsWithNulls keeps rows
+ * {0, 2} over [42, NULL, 17]. Selected rows must hash by value exactly as
+ * the dense reference; the unselected NULL row's output slot must keep
+ * its pre-existing value (plugin contract). */
+void runNullSparseScenario(memory::MemoryPool* pool) {
+    const int32_t rows = 3;
+    const std::vector<std::optional<int32_t>> ints{42, std::nullopt, 17};
+    const uint64_t sentinel = 0xDEADBEEFCAFEULL;
+
+    SelectivityVector sel(rows, false);
+    sel.setValid(0, true);
+    sel.setValid(2, true);
+    sel.updateBounds();
+
+    std::vector<std::unique_ptr<VectorHasher>> hashers;
+    std::vector<VectorPtr> inputs;
+    hashers.push_back(VectorHasher::create(INTEGER(), (column_index_t)0));
+    inputs.push_back(makeNullableIntVector(pool, ints));
+    hashers.back()->decode(*inputs.back(), sel);
+
+    ColumnFormScratch scratch;
+    OmniSubOpCombine combine = OMNI_SUBOP_COMBINE_PACK_FIXED;
+    ADAPTER_CHECK(FillKeyColumns(hashers, sel, scratch, combine),
+                  "null-sparse: FillKeyColumns returned false");
+
+    std::vector<uint8_t> maskBuf;
+    const uint8_t* mask = MaterializeRowMask(sel, maskBuf);
+    ADAPTER_CHECK(mask != nullptr, "null-sparse: mask materialized to null");
+
+    std::vector<uint64_t> sparseHashes(rows, sentinel);
+    hashWithKernel(scratch.columns.data(), 1, rows, sparseHashes, mask);
+
+    /* Dense reference: same values, 1 = null bits, all rows selected. */
+    std::vector<int32_t> rawValues{42, 0, 17};
+    std::vector<uint8_t> refNulls{0x02};
+    OmniSubOpKeyColumn ref{};
+    ref.col_type = OMNI_SUBOP_COL_FIXED;
+    ref.element_size = 4;
+    ref.layout = OMNI_SUBOP_KEY_FLAT;
+    ref.values = rawValues.data();
+    ref.nulls = refNulls.data();
+    ref.has_nulls = 1;
+    std::vector<uint64_t> refHashes(rows, 0);
+    hashWithKernel(&ref, 1, rows, refHashes);
+
+    for (int32_t r = 0; r < rows; ++r) {
+        if (r == 0 || r == 2) {
+            ADAPTER_CHECK(sparseHashes[r] == refHashes[r],
+                          "null-sparse: selected row %d hash %016llx != dense "
+                          "reference %016llx",
+                          (int)r, (unsigned long long)sparseHashes[r],
+                          (unsigned long long)refHashes[r]);
+        } else {
+            ADAPTER_CHECK(sparseHashes[r] == sentinel,
+                          "null-sparse: unselected row %d output slot was "
+                          "overwritten",
+                          (int)r);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -314,8 +571,21 @@ int main() {
      * unselected output slots keep their pre-existing values. */
     runSparseScenario(pool.get());
 
+    /* Scenario E: null-bit polarity — velox validity bits (1 = valid) must
+     * be translated into the ABI's 1 = null bits (2026-12 review: the raw
+     * passthrough hashed valid rows with the null pattern). */
+    runNullPolarityScenario(pool.get());
+
+    /* Scenario F: PER_COLUMN null treatment for a NULL varlen key. */
+    runVarlenNullScenario(pool.get());
+
+    /* Scenario G: the review's sparse probe shape — deselectRowsWithNulls
+     * keeps rows {0, 2} over [42, NULL, 17]; selected rows hash identically
+     * to the dense reference, the unselected NULL slot stays untouched. */
+    runNullSparseScenario(pool.get());
+
     if (g_failures == 0) {
-        printf("velox_adapter_test: ALL PASSED (4 scenarios)\n");
+        printf("velox_adapter_test: ALL PASSED (7 scenarios)\n");
         return 0;
     }
     printf("velox_adapter_test: %d FAILURES\n", g_failures);
