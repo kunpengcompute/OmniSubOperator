@@ -497,7 +497,8 @@ void runNullSparseScenario(memory::MemoryPool* pool) {
                   "null-sparse: FillKeyColumns returned false");
 
     std::vector<uint8_t> maskBuf;
-    const uint8_t* mask = MaterializeRowMask(sel, maskBuf);
+    const uint8_t* mask =
+        omni_subop::velox_adapter::MaterializeRowMask(sel, maskBuf);
     ADAPTER_CHECK(mask != nullptr, "null-sparse: mask materialized to null");
 
     std::vector<uint64_t> sparseHashes(rows, sentinel);
