@@ -34,6 +34,8 @@
 //! ```text
 //! cargo run --release --features arrow --example bench_agg_convert
 //! BENCH_ROWS=8192 cargo run --release --features arrow --example bench_agg_convert
+//! BENCH_LAYOUT=scatter cargo run ...   # every key in an allocation of its own (long keys in Auron)
+//! BENCH_SHUFFLE=1 cargo run ...         # visit the rows in random order (hash table order in Auron)
 //! ```
 //!
 //! On Linux, `perf record` + `perf report` attribute the time to functions
@@ -176,23 +178,88 @@ fn datasets() -> Vec<Dataset> {
             shape: "128B, 64 distinct",
             values: make(batch_rows(), 64, 128, None),
         },
+        // The key of the scenario tried on 2026-12-16 (see the performance
+        // report): two numbers and 88 equal characters, 97 to 104 bytes, a
+        // different value in every row.
+        Dataset {
+            name: "scenario_key",
+            shape: "97-104B, digits + 88 equal chars, all distinct",
+            values: (0..batch_rows())
+                .map(|r| {
+                    Some(format!(
+                        "{}_{}_{}",
+                        1_000_000 + (r * 7919) % 59_000_000,
+                        1 + r % 99_991,
+                        "x".repeat(88)
+                    ))
+                })
+                .collect(),
+        },
     ]
 }
 
-/// Copies the encoded rows into one contiguous buffer and returns the row spans.
+/// How the keys are laid out in memory; override with `BENCH_LAYOUT`.
 ///
-/// Auron keeps grouping keys in a `Vec<OwnedKey>` (SmallVec with inline storage
-/// for short keys), i.e. one allocation with good locality - not one allocation
-/// per row. Both decoders are measured against this layout.
-fn arena_of(rows: &Rows) -> (Vec<u8>, Vec<(usize, usize)>) {
+/// - `arena` (default): every row is copied into one contiguous buffer.
+/// - `scatter`: every row gets an allocation of its own, placed at a varying
+///   offset so that the allocations do not end up next to each other.
+///
+/// Auron keeps grouping keys in a `Vec<OwnedKey>`, and `OwnedKey` is a
+/// `SmallVec<u8, 24>`: a key of at most 24 bytes sits inline in that vector
+/// (the `arena` case is the optimistic picture of it), while a longer key is
+/// heap-allocated on its own, as in `scatter`. Use `scatter` for long keys.
+fn scatter_layout() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("BENCH_LAYOUT").map(|v| v == "scatter").unwrap_or(false))
+}
+
+/// Returns the buffer holding the rows (`arena` layout), the per-row buffers
+/// (`scatter` layout, empty otherwise) and, for every row, the start and end
+/// of the row inside its buffer.
+fn arena_of(rows: &Rows) -> (Vec<u8>, Vec<Vec<u8>>, Vec<(usize, usize)>) {
     let mut arena = Vec::new();
+    let mut holders = Vec::new();
     let mut spans = Vec::with_capacity(rows.num_rows());
+    let mut rng = Lcg(0x5CA7);
     for row in rows.iter() {
         let bytes = row.as_ref();
-        spans.push((arena.len(), arena.len() + bytes.len()));
-        arena.extend_from_slice(bytes);
+        if scatter_layout() {
+            let offset = (rng.next() >> 33) as usize % 64;
+            let mut holder = vec![0u8; offset + bytes.len()];
+            holder[offset..offset + bytes.len()].copy_from_slice(bytes);
+            spans.push((offset, offset + bytes.len()));
+            holders.push(holder);
+        } else {
+            spans.push((arena.len(), arena.len() + bytes.len()));
+            arena.extend_from_slice(bytes);
+        }
     }
-    (arena, spans)
+    (arena, holders, spans)
+}
+
+/// Row `index` as a byte slice; see `arena_of`.
+fn key_at<'a>(index: usize, arena: &'a [u8], holders: &'a [Vec<u8>], spans: &[(usize, usize)]) -> &'a [u8] {
+    let (start, end) = spans[index];
+    if holders.is_empty() {
+        &arena[start..end]
+    } else {
+        &holders[index][start..end]
+    }
+}
+
+fn keys_of<'a>(arena: &'a [u8], holders: &'a [Vec<u8>], spans: &[(usize, usize)]) -> Vec<&'a [u8]> {
+    (0..spans.len()).map(|index| key_at(index, arena, holders, spans)).collect()
+}
+
+/// Visit the rows in a random order; override with `BENCH_SHUFFLE=1`.
+///
+/// Auron reads the keys in the order of its hash table, which is unrelated to
+/// the order in which the keys were allocated. With `scatter` and no shuffle
+/// the rows are still visited in allocation order, i.e. sequentially in
+/// memory, which hides the cost of reading a key a second time.
+fn shuffled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("BENCH_SHUFFLE").map(|v| v == "1").unwrap_or(false))
 }
 
 /// Runs `f` `ITERS` times and returns the best (and median) wall time per call.
@@ -469,11 +536,15 @@ fn all_string_dataset(name: &str, shape: &str, columns: &[Vec<Option<String>>], 
     let rows = converter
         .convert_columns(&arrays)
         .expect("convert columns");
-    let (arena, spans) = arena_of(&rows);
-    let keys: Vec<&[u8]> = spans
-        .iter()
-        .map(|(start, end)| &arena[*start..*end])
-        .collect();
+    let (arena, holders, spans) = arena_of(&rows);
+    let mut keys: Vec<&[u8]> = keys_of(&arena, &holders, &spans);
+    if shuffled() {
+        let mut rng = Lcg(0x5710FF);
+        for i in (1..keys.len()).rev() {
+            let j = (rng.next() >> 33) as usize % (i + 1);
+            keys.swap(i, j);
+        }
+    }
 
     let arrow = measure_arrow(&converter, &keys, bytes);
     let micro = measure(|| {
@@ -519,11 +590,15 @@ fn key_dataset(name: &str, shape: &str, columns: &[ArrayRef]) {
     let rows = converter
         .convert_columns(columns)
         .expect("convert columns");
-    let (arena, spans) = arena_of(&rows);
-    let keys: Vec<&[u8]> = spans
-        .iter()
-        .map(|(start, end)| &arena[*start..*end])
-        .collect();
+    let (arena, holders, spans) = arena_of(&rows);
+    let mut keys: Vec<&[u8]> = keys_of(&arena, &holders, &spans);
+    if shuffled() {
+        let mut rng = Lcg(0x5710FF);
+        for i in (1..keys.len()).rev() {
+            let j = (rng.next() >> 33) as usize % (i + 1);
+            keys.swap(i, j);
+        }
+    }
 
     println!("{name}  ({shape}, {} rows)", batch_rows());
     let arrow = measure_arrow(&converter, &keys, 0);
