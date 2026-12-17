@@ -28,6 +28,9 @@ enum {
     OMNI_SUBOP_ERR_SINK_UNSUPPORTED = -3,
     /* readMultiPiece returned a non-zero status. */
     OMNI_SUBOP_ERR_READ_FAILED = -4,
+    /* Defensive: an adapter's coverage decision was wrong and the kernel
+     * cannot process the handed-over columns (keyHasher). */
+    OMNI_SUBOP_ERR_UNSUPPORTED = -5,
 };
 
 #endif // OMNI_SUBOP_ERROR_CODE_H

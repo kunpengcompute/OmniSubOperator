@@ -45,7 +45,13 @@ include(CMakePackageConfigHelpers)
 
 file(GLOB OMNI_SUBOP_KERNEL_SOURCES CONFIGURE_DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/*.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/*/*.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/*/*.cpp
+        # Per-micro-operator subdirectories under src/kernel/common/<op>/
+        # keep shared headers at common/ top level; the kernel sources of
+        # each micro-operator live in its own directory (e.g.
+        # common/keyhasher/*.cpp). CONFIGURE_DEPENDS picks up new
+        # micro-operators dropped there with zero CMake edits.
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/*/*/*.cpp)
 
 add_library(omni_subop ${OMNI_SUBOP_LIBRARY_TYPE} ${OMNI_SUBOP_KERNEL_SOURCES})
 add_library(omni_subop::omni_subop ALIAS omni_subop)
