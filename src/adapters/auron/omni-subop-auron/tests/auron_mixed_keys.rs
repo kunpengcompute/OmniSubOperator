@@ -248,3 +248,51 @@ fn truncated_row_is_rejected() {
     let error = session.convert_columns(&data_types).expect_err("truncated row");
     assert!(matches!(error, omni_subop_auron::SubOpError::Adapter(_)), "{error}");
 }
+
+#[test]
+fn truncated_string_row_is_rejected() {
+    let columns = vec![
+        string_column(vec![Some("abcdef".to_string())]),
+        string_column(vec![Some("tail".to_string())]),
+    ];
+    let mut rows = encode_rows(&columns, sort_options(false));
+    // Cut the last token byte of the second string's block chain.
+    let last = rows[0].len() - 1;
+    rows[0].truncate(last);
+    let layout = RowLayout::from_fields(
+        columns.iter().map(|column| column.data_type().clone()),
+        Sort::from(sort_options(false)),
+    )
+    .expect("layout");
+    let session = SubOpSession::try_new(&layout, &rows).expect("applicable");
+    let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
+    let error = session
+        .convert_columns(&data_types)
+        .expect_err("truncated string row");
+    assert!(
+        matches!(error, omni_subop_auron::SubOpError::Adapter(_)),
+        "{error}"
+    );
+}
+
+#[test]
+fn truncated_single_string_row_is_rejected() {
+    let columns = vec![string_column(vec![Some("abcdef".to_string())])];
+    let mut rows = encode_rows(&columns, sort_options(false));
+    let last = rows[0].len() - 1;
+    rows[0].truncate(last);
+    let layout = RowLayout::from_fields(
+        columns.iter().map(|column| column.data_type().clone()),
+        Sort::from(sort_options(false)),
+    )
+    .expect("layout");
+    let session = SubOpSession::try_new(&layout, &rows).expect("applicable");
+    let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
+    let error = session
+        .convert_columns(&data_types)
+        .expect_err("truncated string row");
+    assert!(
+        matches!(error, omni_subop_auron::SubOpError::Adapter(_)),
+        "{error}"
+    );
+}

@@ -65,10 +65,16 @@ pub use omni_subop_sys::{
 
 /// Convenience wrapper mirroring the C entry point (see
 /// [`omni_subop_sys::extract_strings_batch`]).
-pub fn extract_strings_batch(
+///
+/// # Safety
+///
+/// Same contract as [`omni_subop_sys::extract_strings_batch`]: `args` must be
+/// fully initialized, and every pointer and callback inside it must be valid
+/// for `args.numRows` rows and result slots.
+pub unsafe fn extract_strings_batch(
     args: &OmniSubOpExtractStringsArgs,
 ) -> (i32, OmniSubOpExtractStringsResult) {
-    omni_subop_sys::extract_strings_batch(args)
+    unsafe { omni_subop_sys::extract_strings_batch(args) }
 }
 
 #[cfg(test)]

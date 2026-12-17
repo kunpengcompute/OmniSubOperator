@@ -130,7 +130,14 @@ impl PartialOrd for VarLoc {
 
 impl Ord for VarLoc {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.payload as usize).cmp(&(other.payload as usize))
+        // Compare every field, so `cmp == Equal` is equivalent to the derived
+        // `PartialEq` (comparing only the pointer would violate the Ord
+        // contract for two locations that share a payload but differ in size).
+        (self.payload as usize, self.storage_size, self.decoded_len).cmp(&(
+            other.payload as usize,
+            other.storage_size,
+            other.decoded_len,
+        ))
     }
 }
 
@@ -713,6 +720,26 @@ mod tests {
             assert_eq!(layout.column_offset(row.as_ptr(), 0).unwrap(), 0);
             assert_eq!(layout.column_offset(row.as_ptr(), 1).unwrap(), 5);
         }
+    }
+
+    #[test]
+    fn var_loc_order_agrees_with_equality() {
+        let payload = [0u8; 8];
+        let a = VarLoc {
+            payload: payload.as_ptr(),
+            storage_size: 9,
+            decoded_len: 1,
+        };
+        let b = VarLoc {
+            payload: payload.as_ptr(),
+            storage_size: 18,
+            decoded_len: 9,
+        };
+        // Same payload pointer, different sizes: not equal, so Ord must not
+        // report Equal either (the contract required by Rust's Ord trait).
+        assert_ne!(a, b);
+        assert_ne!(a.cmp(&b), std::cmp::Ordering::Equal);
+        assert_eq!(a.cmp(&a), std::cmp::Ordering::Equal);
     }
 
     #[test]

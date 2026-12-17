@@ -426,14 +426,16 @@ fn breakdown(layout: &RowLayout, keys: &[&[u8]], col: usize) {
     args.sink = sink;
     // `as_c` borrows the accessor through its address; the kernel is called
     // while the local `accessor` is alive.
-    let (status, _counters) = omni_subop_auron::extract_strings_batch(&args);
+    // SAFETY: `args` borrows only live locals of this function (keys, accessor,
+    // sink callbacks) for the duration of each call.
+    let (status, _counters) = unsafe { omni_subop_auron::extract_strings_batch(&args) };
     assert_eq!(
         status,
         OMNI_SUBOP_ERR_SINK_UNSUPPORTED as i32,
         "the scan-only sink must stop the kernel at the reservation"
     );
     let seconds = measure(|| {
-        let (status, _counters) = omni_subop_auron::extract_strings_batch(&args);
+        let (status, _counters) = unsafe { omni_subop_auron::extract_strings_batch(&args) };
         black_box(status);
     });
     report(&stage("scan pass only"), seconds, batch_rows(), 0);
@@ -455,7 +457,8 @@ fn breakdown(layout: &RowLayout, keys: &[&[u8]], col: usize) {
         emitOutOfLineRun: Some(noop_emit_out_of_line_run),
     };
     let seconds = measure(|| {
-        let (status, _counters) = omni_subop_auron::extract_strings_batch(&args);
+        // SAFETY: as above; `args` only references live locals of this function.
+        let (status, _counters) = unsafe { omni_subop_auron::extract_strings_batch(&args) };
         black_box(status);
     });
     report(&stage("kernel only"), seconds, batch_rows(), 0);

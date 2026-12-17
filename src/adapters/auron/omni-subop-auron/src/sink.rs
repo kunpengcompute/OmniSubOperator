@@ -38,6 +38,7 @@
 //! unexpected.
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::os::raw::c_char;
 
 use arrow_array::{Array, ArrayRef};
@@ -90,21 +91,14 @@ enum Offsets {
 }
 
 impl Offsets {
-    /// Allocates the chain uninitialised: every entry is written before use (the
-    /// emit path fills the null gaps and the final tail).
+    /// Allocates the chain zeroed; the emit path overwrites every entry with
+    /// the final offset before `finish` reads it.
     fn new(num_rows: usize, wide: bool) -> Self {
         let len = num_rows + 1;
         if wide {
-            let mut offsets = Vec::with_capacity(len);
-            // SAFETY: i64 has no invalid bit patterns, and every entry of the
-            // chain is written exactly once before `finish` reads it.
-            unsafe { offsets.set_len(len) };
-            Offsets::Wide(offsets)
+            Offsets::Wide(vec![0; len])
         } else {
-            let mut offsets = Vec::with_capacity(len);
-            // SAFETY: as above.
-            unsafe { offsets.set_len(len) };
-            Offsets::Narrow(offsets)
+            Offsets::Narrow(vec![0; len])
         }
     }
 
@@ -131,7 +125,8 @@ pub struct ArrowStringSink {
     num_rows: usize,
     wide: bool,
     /// Reserved output buffer; written by the kernel through a raw pointer.
-    values: Vec<u8>,
+    /// Held as `MaybeUninit<u8>` until `finish` knows every byte is written.
+    values: Vec<MaybeUninit<u8>>,
     /// Bytes emitted so far == start offset of the next emitted row.
     written: u64,
     /// Next row whose offsets entry is not final yet.
@@ -302,6 +297,20 @@ impl ArrowStringSink {
         }
         // Only the bytes the kernel wrote are handed to arrow.
         self.values.truncate(emitted as usize);
+        // The kernel has written every reserved byte (`emitted` was checked
+        // against the buffer length above), so the uninitialised element type
+        // can now be viewed as `u8`: the two have the same layout and neither
+        // has drop glue.
+        let mut raw_values = std::mem::ManuallyDrop::new(self.values);
+        // SAFETY: every element up to `len` was written through the pointer
+        // returned by `reserve`, and `len` is `emitted`.
+        let values: Vec<u8> = unsafe {
+            Vec::from_raw_parts(
+                raw_values.as_mut_ptr().cast::<u8>(),
+                raw_values.len(),
+                raw_values.capacity(),
+            )
+        };
 
         let nulls = match self.nulls.take() {
             Some(mut builder) => {
@@ -337,7 +346,7 @@ impl ArrowStringSink {
                 .null_count(self.null_count)
                 .null_bit_buffer(null_bitmap)
                 .add_buffer(self.offsets.into_buffer())
-                .add_buffer(Buffer::from_vec(self.values))
+                .add_buffer(Buffer::from_vec(values))
                 .build_unchecked()
         };
         // Debug builds (and so the tests) still pay for the full validation.
@@ -377,9 +386,9 @@ unsafe extern "C" fn reserve(ctx: *mut c_void, total_bytes: u64) -> *mut c_char 
     // One allocation for the whole column; the kernel writes through the
     // returned pointer, so the buffer must never be resized afterwards. The
     // bytes are intentionally *not* zeroed - the kernel fills all of them.
-    let mut values = Vec::with_capacity(total_bytes as usize);
-    // SAFETY: u8 has no invalid bit patterns, and the kernel writes exactly
-    // `total_bytes` bytes before the sink reads any of them.
+    let mut values: Vec<MaybeUninit<u8>> = Vec::with_capacity(total_bytes as usize);
+    // SAFETY: `MaybeUninit<u8>` accepts uninitialised elements, and the kernel
+    // writes exactly `total_bytes` bytes before `finish` reads any of them.
     unsafe { values.set_len(total_bytes as usize) };
     sink.values = values;
     sink.reserved = true;

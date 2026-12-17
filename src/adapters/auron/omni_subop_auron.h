@@ -86,10 +86,13 @@ typedef struct OmniSubOpAuronColumn {
  * Decodes every column of `num_rows` grouping keys.
  *
  * `columns` has `num_columns` entries describing the columns of the key in
- * order. `rows[i]` holds one encoded row of `row_lengths[i]` bytes, which the
- * adapter checks before it reads a fixed-width value; a NULL row pointer is a
- * row that is null in every column. `out` receives one entry per column, in
- * column order; the entries are zeroed first.
+ * order. `rows[i]` holds one encoded row of `row_lengths[i]` bytes; a NULL row
+ * pointer is a row that is null in every column. When `row_lengths` is not
+ * NULL the adapter checks every read against it, for fixed-width values as
+ * well as string sentinels and block chains. A NULL `row_lengths` is accepted
+ * only when every column is a string (the 1 MiB per-column scan cap still
+ * bounds the walk). `out` receives one entry per column, in column order; the
+ * entries are zeroed first. `out` must not be NULL when `num_columns > 0`.
  *
  * On success the output is complete. On an error code nothing in `out` may be
  * used: everything allocated for the call has been released.

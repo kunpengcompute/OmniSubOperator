@@ -18,7 +18,9 @@
 #define OMNI_SUBOP_EXTRACT_COLUMNS_BATCH_CORE_H
 
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <new>
 
 #include "extract_strings_batch.h"
 #include "ExtractStringsBatchCore.h"
@@ -74,6 +76,15 @@ inline int32_t ExtractColumnsBatch(
 
     const bool blockedDescending =
             (args->flags & OMNI_SUBOP_FLAG_BLOCKED_DESCENDING) != 0;
+    /* Reject slot counts that cannot be represented on this platform before
+     * the multiplication below; on 32-bit targets a large (row, column) pair
+     * would otherwise wrap around to a tiny allocation. */
+    const uint64_t maxSlots =
+            static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    if (static_cast<uint64_t>(numRows) >
+        maxSlots / static_cast<uint64_t>(numColumns)) {
+        return OMNI_SUBOP_ERR_INVALID_ARG;
+    }
     const size_t slotsNeeded = static_cast<size_t>(numRows) * static_cast<size_t>(numColumns);
 
     /* (row, column) slots; (row r, column c) is at r * numColumns + c. Every
@@ -82,14 +93,22 @@ inline int32_t ExtractColumnsBatch(
     std::unique_ptr<OmniSubOpStringRef[]> heapSlots;
     OmniSubOpStringRef *slots = stackSlots;
     if (slotsNeeded > kColumnsStackSlotLimit) {
-        heapSlots.reset(new OmniSubOpStringRef[slotsNeeded]);
+        heapSlots.reset(new (std::nothrow) OmniSubOpStringRef[slotsNeeded]);
+        if (heapSlots == nullptr) {
+            return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+        }
         slots = heapSlots.get();
     }
 
-    std::unique_ptr<uint64_t[]> totalBytes(new uint64_t[numColumns]);
-    std::unique_ptr<uint32_t[]> nullRows(new uint32_t[numColumns]);
-    std::unique_ptr<uint32_t[]> contiguousRows(new uint32_t[numColumns]);
-    std::unique_ptr<uint32_t[]> blockedRows(new uint32_t[numColumns]);
+    /* The core is called through an extern "C" entry point, so allocations use
+     * the non-throwing form: a C++ exception must not cross the C ABI. */
+    std::unique_ptr<uint64_t[]> totalBytes(new (std::nothrow) uint64_t[numColumns]);
+    std::unique_ptr<uint32_t[]> nullRows(new (std::nothrow) uint32_t[numColumns]);
+    std::unique_ptr<uint32_t[]> contiguousRows(new (std::nothrow) uint32_t[numColumns]);
+    std::unique_ptr<uint32_t[]> blockedRows(new (std::nothrow) uint32_t[numColumns]);
+    if (!totalBytes || !nullRows || !contiguousRows || !blockedRows) {
+        return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+    }
     for (int32_t column = 0; column < numColumns; ++column) {
         totalBytes[column] = 0;
         nullRows[column] = 0;

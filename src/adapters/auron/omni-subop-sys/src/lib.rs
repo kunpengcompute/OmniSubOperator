@@ -20,7 +20,7 @@
 //! args.sink.reserve = Some(my_reserve);
 //! args.sink.emitOutOfLine = Some(my_emit);
 //!
-//! let (status, counters) = extract_strings_batch(&args);
+//! let (status, counters) = unsafe { extract_strings_batch(&args) };
 //! assert_eq!(status, OMNI_SUBOP_OK);
 //! ```
 
@@ -39,16 +39,22 @@ pub const ABI_VERSION: u32 = OMNI_SUBOP_ABI_VERSION;
 /// counters. A non-zero status means "fall back to the engine implementation":
 /// the output may have been partially written, so the caller must treat the
 /// result as invalid.
-pub fn extract_strings_batch(
+///
+/// # Safety
+///
+/// `args` must be a fully initialized `OmniSubOpExtractStringsArgs` whose
+/// pointers and callbacks obey the contract in `extract_strings_batch.h`:
+/// `rows`/`rowNumbers` must be readable for `args.numRows` entries, every row
+/// pointer must address a readable row, and the accessor/sink callbacks must
+/// be valid for the duration of the call (with `args.sink.ctx` pointing at
+/// live state). The returned counters are initialized by this function.
+pub unsafe fn extract_strings_batch(
     args: &OmniSubOpExtractStringsArgs,
 ) -> (i32, OmniSubOpExtractStringsResult) {
     // SAFETY: the counters struct accepts the zero bit pattern.
     let mut counters: OmniSubOpExtractStringsResult = unsafe { std::mem::zeroed() };
-    // SAFETY: `args` is a fully initialized C ABI struct owned by the caller for
-    // the duration of the call, and the kernel only writes into `counters` and
-    // into the buffers reachable through `args.sink`. All pointers inside
-    // `args` must be valid for `args.numRows` rows / slots - that is the
-    // caller's (adapter's) responsibility, same as for the C adapters.
+    // SAFETY: the caller upholds the contract above; the kernel only writes
+    // into `counters` and the buffers reachable through `args.sink`.
     let status = unsafe { omni_subop_extract_strings_batch(args as *const _, &mut counters) };
     (status, counters)
 }
@@ -390,7 +396,9 @@ mod tests {
         args.sink.emitOutOfLine = Some(emit_out_of_line);
         args.sink.emitOutOfLineRun = Some(emit_out_of_line_run);
 
-        let (status, counters) = extract_strings_batch(&args);
+        // SAFETY: `args` points at `ctx` and the row arena, both of which
+        // outlive the call, and all callbacks match the C ABI contract.
+        let (status, counters) = unsafe { extract_strings_batch(&args) };
 
         let mut decoded = Vec::with_capacity(row_count as usize);
         let mut null_rows = Vec::new();
@@ -526,7 +534,31 @@ mod tests {
         args.sink.setNull = Some(set_null);
         args.sink.reserve = Some(reserve);
         args.sink.emitOutOfLine = Some(emit_out_of_line);
-        let (status, _) = extract_strings_batch(&args);
+        // SAFETY: as above, `args` borrows only live local buffers for the call.
+        let (status, _) = unsafe { extract_strings_batch(&args) };
         assert_eq!(status, OMNI_SUBOP_ERR_ACCESSOR as i32);
+    }
+
+    #[test]
+    fn auron_extract_keys_rejects_missing_out() {
+        let rows = [std::ptr::null::<c_char>()];
+        let spec = OmniSubOpAuronColumnSpec {
+            kind: OMNI_SUBOP_AURON_STRING32 as i32,
+            width: 0,
+        };
+        // SAFETY: `rows`, `spec` are live for the call and `row_lengths` is
+        // optional for an all-string key; `out` is deliberately NULL.
+        let status = unsafe {
+            omni_subop_auron_extract_keys(
+                rows.as_ptr(),
+                std::ptr::null(),
+                1,
+                &spec,
+                1,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, OMNI_SUBOP_ERR_INVALID_ARG as i32);
     }
 }

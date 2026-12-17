@@ -112,7 +112,7 @@ pub struct CxxColumn {
 struct CxxAllocation(NonNull<u8>);
 
 // SAFETY: the pointer refers to memory that only this object releases, and
-// `omni_subop_auron_free` (std::free) may be called from any thread.
+// `omni_subop_auron_free` may be called from any thread.
 unsafe impl Send for CxxAllocation {}
 unsafe impl Sync for CxxAllocation {}
 
@@ -143,12 +143,13 @@ fn wrap(pointer: NonNull<u8>, len: usize) -> Buffer {
 /// Calls the C++ adapter for a batch of grouping keys.
 ///
 /// `rows` holds the arrow-row encodings (a NULL pointer is a row that is null
-/// in every column) and `row_lengths` their lengths in bytes, which bound
-/// every read of a fixed-width value. Keys without a fixed-width column do
-/// not need the lengths and pass an empty slice. `kinds` describes every column of the
-/// key in order. The result has one entry per column, in the same order.
-/// `Err` carries the status code of the C++ side and must make the caller
-/// fall back.
+/// in every column) and `row_lengths` their lengths in bytes. When non-empty,
+/// it bounds every read of the C++ side, including string sentinels and block
+/// chains. It may be empty only for all-string keys whose encodings are
+/// already trusted; the 1 MiB per-column scan cap still applies. `kinds`
+/// describes every column of the key in order. The result has one entry per
+/// column, in the same order. `Err` carries the status code of the C++ side
+/// and must make the caller fall back.
 pub fn extract_keys(
     rows: &[*const c_char],
     row_lengths: &[i32],
@@ -178,7 +179,7 @@ pub fn extract_keys(
     let status = unsafe {
         omni_subop_auron_extract_keys(
             rows.as_ptr(),
-            // All-string keys carry no lengths; the C++ side never reads them.
+            // An empty slice requests the optional un-bounded string path.
             if row_lengths.is_empty() {
                 std::ptr::null()
             } else {
@@ -219,6 +220,46 @@ impl Drop for CxxColumn {
     }
 }
 
+/// Checks the cheap structural invariants of the string offsets produced by
+/// the C++ adapter.
+///
+/// # Safety
+///
+/// `offsets` must point to `num_rows + 1` readable entries of the type
+/// selected by `wide` (i64 when true, i32 otherwise).
+unsafe fn check_offsets(
+    offsets: NonNull<u8>,
+    num_rows: usize,
+    wide: bool,
+    values_len: usize,
+) -> Result<(), SinkError> {
+    let count = num_rows + 1;
+    let mut previous: i64 = 0;
+    for index in 0..count {
+        // SAFETY: the caller guarantees `count` readable entries of the
+        // selected integer type.
+        let current = unsafe {
+            if wide {
+                *offsets.as_ptr().cast::<i64>().add(index)
+            } else {
+                i64::from(*offsets.as_ptr().cast::<i32>().add(index))
+            }
+        };
+        if current < previous {
+            return Err(SinkError::Arrow(format!(
+                "offset {index} ({current}) is smaller than the previous offset ({previous})"
+            )));
+        }
+        previous = current;
+    }
+    if previous as u64 != values_len as u64 {
+        return Err(SinkError::Arrow(format!(
+            "last offset {previous} does not match {values_len} value bytes"
+        )));
+    }
+    Ok(())
+}
+
 impl CxxColumn {
     /// Wraps the column into an arrow array of `data_type`.
     ///
@@ -236,6 +277,57 @@ impl CxxColumn {
             ColumnKind::Integer { width, .. } => width,
             ColumnKind::Boolean => 0,
         };
+        // Cheap checks that also run in release builds: the C++ adapter is a
+        // raw pointer producer, so a broken offsets chain or wrong buffer
+        // length must fail here instead of reaching arrow's unchecked builder.
+        if self.null_count > self.num_rows {
+            return Err(SinkError::Arrow(format!(
+                "null count {} exceeds {} rows",
+                self.null_count, self.num_rows
+            )));
+        }
+        if self.null_count > 0 && self.nulls.is_none() {
+            return Err(SinkError::Arrow(
+                "column reports nulls but has no validity bitmap".to_string(),
+            ));
+        }
+        match self.kind {
+            ColumnKind::String { wide } => {
+                let Some(offsets) = self.offsets else {
+                    return Err(SinkError::Arrow(
+                        "string column has no offsets buffer".to_string(),
+                    ));
+                };
+                if self.values_len != 0 && self.values.is_none() {
+                    return Err(SinkError::Arrow(
+                        "string column has bytes but no values buffer".to_string(),
+                    ));
+                }
+                // SAFETY: `offsets` points to `self.num_rows + 1` entries of
+                // the width the C++ adapter allocated for this column.
+                unsafe { check_offsets(offsets, self.num_rows, wide, self.values_len)? };
+            }
+            ColumnKind::Integer { width, .. } => {
+                let expected = self.num_rows.checked_mul(width).ok_or_else(|| {
+                    SinkError::Arrow("value buffer length overflow".to_string())
+                })?;
+                if self.values.is_none() || self.values_len != expected {
+                    return Err(SinkError::Arrow(format!(
+                        "integer column has {} value bytes, expected {expected}",
+                        self.values_len
+                    )));
+                }
+            }
+            ColumnKind::Boolean => {
+                let expected = bits_len(self.num_rows);
+                if self.values.is_none() || self.values_len != expected {
+                    return Err(SinkError::Arrow(format!(
+                        "boolean column has {} value bytes, expected {expected}",
+                        self.values_len
+                    )));
+                }
+            }
+        }
         // SAFETY: the buffers were filled by the C++ adapter, which drives the
         // same kernel as the Rust sink and checks the same invariants:
         // - a string column has `num_rows + 1` monotonically increasing

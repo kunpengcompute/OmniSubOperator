@@ -77,7 +77,18 @@ fn compile_kernel(kernel_dir: &Path, adapter_source: &Path, src_dir: &Path) {
     build.cpp(true);
     build.include(src_dir);
     build.std("c++17");
-    build.opt_level(3);
+    // Respect Cargo's profile (cc reads OPT_LEVEL), so debug and test builds
+    // stay debuggable and release builds keep the profile's optimisation level.
+    // OMNI_SUBOP_CXX_OPT_LEVEL overrides it explicitly when needed.
+    println!("cargo:rerun-if-env-changed=OMNI_SUBOP_CXX_OPT_LEVEL");
+    if let Ok(level) = env::var("OMNI_SUBOP_CXX_OPT_LEVEL") {
+        match level.parse::<u32>() {
+            Ok(level) => {
+                build.opt_level(level);
+            }
+            Err(_) => panic!("OMNI_SUBOP_CXX_OPT_LEVEL must be a non-negative integer"),
+        }
+    }
     // Static consumers see plain declarations (see src/kernel/common/export.h).
     build.define("OMNI_SUBOP_STATIC", None);
     for source in sources {

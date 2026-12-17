@@ -21,7 +21,7 @@ use omni_subop_sys::{
 };
 
 use crate::accessor::Accessor;
-use crate::row_format::{ColType, RowLayout};
+use crate::row_format::RowLayout;
 use crate::sink::{ArrowStringSink, SinkError};
 
 /// Why a column could not be converted; the caller logs it and falls back.
@@ -69,8 +69,8 @@ impl std::error::Error for SubOpError {}
 pub struct SubOpSession<'a> {
     layout: &'a RowLayout,
     rows: Vec<*const c_char>,
-    /// Length in bytes of every row, built only when the key has a
-    /// fixed-width column: the C++ adapter checks them before it reads one.
+    /// Length in bytes of every row; the C++ adapter uses them to bound every
+    /// read of a fixed-width value and of a string sentinel / block chain.
     row_lengths: Vec<i32>,
 }
 
@@ -85,19 +85,19 @@ impl<'a> SubOpSession<'a> {
         if keys.is_empty() || !crate::applicable(layout) {
             return None;
         }
+        // The C++ side takes the row count as i32; reject larger batches here
+        // so the conversions below cannot truncate.
+        i32::try_from(keys.len()).ok()?;
         let rows = keys
             .iter()
             .map(|key| key.as_ref().as_ptr() as *const c_char)
             .collect();
-        // Only keys with a fixed-width column need the row lengths; building
-        // them costs a pass over the rows, which all-string keys do not pay.
-        let row_lengths = if layout.cols().iter().any(|col| *col != ColType::Var) {
-            keys.iter()
-                .map(|key| i32::try_from(key.as_ref().len()).ok())
-                .collect::<Option<Vec<i32>>>()?
-        } else {
-            Vec::new()
-        };
+        // Every row's length is passed to the C++ side so it can bound string
+        // sentinels and block chains as well as fixed-width reads.
+        let row_lengths = keys
+            .iter()
+            .map(|key| i32::try_from(key.as_ref().len()).ok())
+            .collect::<Option<Vec<i32>>>()?;
         Some(Self {
             layout,
             rows,
@@ -179,8 +179,10 @@ impl<'a> SubOpSession<'a> {
             unsafe { std::mem::zeroed() }
         };
         args.rows = self.rows.as_ptr();
-        args.numRows = self.rows.len() as i32;
-        args.offset = col as i32; // for Auron this parameter means the column index
+        args.numRows = i32::try_from(self.rows.len())
+            .map_err(|_| SubOpError::UnsupportedLayout)?;
+        // For Auron this parameter means the column index.
+        args.offset = i32::try_from(col).map_err(|_| SubOpError::NotAStringColumn(col))?;
         args.hasNulls = 0; // nulls are reported by the accessor
         args.flags = if sort.descending {
             OMNI_SUBOP_FLAG_BLOCKED_DESCENDING
@@ -190,7 +192,9 @@ impl<'a> SubOpSession<'a> {
         args.accessor = accessor.as_c();
         args.sink = sink.as_c();
 
-        let (status, _counters) = extract_strings_batch(&args);
+        // SAFETY: `rows` and the accessor/sink callbacks only reference state
+        // that outlives this call, and `numRows` matches the pointer slices.
+        let (status, _counters) = unsafe { extract_strings_batch(&args) };
         if status != OMNI_SUBOP_OK as i32 {
             return Err(SubOpError::Kernel(status));
         }

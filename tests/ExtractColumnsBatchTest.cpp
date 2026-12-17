@@ -420,3 +420,10 @@ TEST(ExtractColumnsBatch, StackAndHeapSlots)
         }
     }
 }
+
+/* The multi-column entry reuses the string types of the single-column entry,
+ * so its ABI version is the library ABI version. */
+TEST(ExtractColumnsBatch, AbiVersionMatchesLibrary)
+{
+    EXPECT_EQ(OMNI_SUBOP_COLUMNS_ABI_VERSION, OMNI_SUBOP_ABI_VERSION);
+}

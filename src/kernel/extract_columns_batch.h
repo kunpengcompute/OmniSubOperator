@@ -31,8 +31,11 @@
 extern "C" {
 #endif
 
-/* C ABI version of this micro-operator. */
-#define OMNI_SUBOP_COLUMNS_ABI_VERSION 1u
+/* C ABI version of this micro-operator. The multi-column entry shares the
+ * string types (OmniSubOpStringRef/Sink/Accessor) with ExtractStringsBatch and
+ * is shipped in the same library, so its version is the library ABI version
+ * (and moves together with the library SOVERSION). */
+#define OMNI_SUBOP_COLUMNS_ABI_VERSION OMNI_SUBOP_ABI_VERSION
 
 typedef struct OmniSubOpExtractColumnsArgs {
     /* Row pointers. Entries may be NULL (a row that is null in every

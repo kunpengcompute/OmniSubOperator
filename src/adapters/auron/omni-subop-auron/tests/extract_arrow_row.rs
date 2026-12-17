@@ -168,7 +168,8 @@ fn run(rows: &[Vec<u8>], layout: &RowLayout, col: usize, descending: bool) -> (i
     args.sink.reserve = Some(reserve);
     args.sink.emitOutOfLine = Some(emit_out_of_line);
 
-    let (status, counters) = extract_strings_batch(&args);
+    // SAFETY: `args` only references the live `rows`/`sink`/`accessor` locals.
+    let (status, counters) = unsafe { extract_strings_batch(&args) };
     assert_eq!(status, OMNI_SUBOP_OK as i32, "kernel rejected the batch");
 
     let decoded = (0..rows.len())
@@ -324,7 +325,8 @@ fn out_of_range_column_falls_back() {
     args.accessor = c_accessor;
     args.sink.ctx = &mut sink as *mut Sink as *mut c_void;
     args.sink.setNull = Some(set_null);
-    let (status, _) = extract_strings_batch(&args);
+    // SAFETY: `args` only references the live local row/sink/accessor state.
+    let (status, _) = unsafe { extract_strings_batch(&args) };
     // The kernel maps any accessor error to ERR_ACCESSOR: the seam then falls
     // back to RowConverter::convert_rows.
     assert_ne!(status, OMNI_SUBOP_OK as i32);

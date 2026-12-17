@@ -28,10 +28,12 @@
 
 #include <cstring>
 #include <memory>
+#include <new>
 
 #include <stdlib.h>
 
 #include "extract_strings_batch.h"
+#include "kernel/common/block_encoding.h"
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -54,17 +56,6 @@ constexpr int32_t kAccessorRunSize = 64;
 
 /* Consecutive same-kind rows per sink run callback. */
 constexpr int32_t kSinkRunSize = 64;
-
-/* arrow-row variable-length block layout, as produced by arrow-rs and decoded
- * by the Auron adapter: up to kMiniBlockCount mini blocks of kMiniBlockSize
- * bytes, then blocks of kBlockSize bytes. Every block is followed by one token
- * byte: kBlockContinuation means "another block follows", any other value is
- * the number of valid bytes in that block. Descending sort options store the
- * whole payload bit-inverted. */
-constexpr int32_t kMiniBlockCount = 4;
-constexpr uint32_t kMiniBlockSize = 8;
-constexpr uint32_t kBlockSize = 32;
-constexpr uint8_t kBlockContinuation = 0xFF;
 
 #if defined(__GNUC__) || defined(__clang__)
 #define OMNI_SUBOP_PREFETCH(ptr) __builtin_prefetch((ptr), 0, 1)
@@ -137,19 +128,6 @@ inline void CopyStringBytes(char *dst, const char *src, uint32_t size)
     }
     if (size == 1) {
         dst[0] = src[0];
-    }
-}
-
-/* Number of valid bytes carried by one block, given its token byte. The sort
- * order is a template parameter: it is the same for every row of a batch, so
- * the per-block code carries no branch for it. */
-template <bool kDescending>
-inline uint32_t BlockValidBytes(uint8_t token)
-{
-    if constexpr (kDescending) {
-        return static_cast<uint32_t>(static_cast<uint8_t>(~token));
-    } else {
-        return static_cast<uint32_t>(token);
     }
 }
 
@@ -531,7 +509,11 @@ inline int32_t ExtractStringsBatch(
     std::unique_ptr<OmniSubOpStringRef[]> heapSlots;
     OmniSubOpStringRef *slots = stackSlots;
     if (numRows > kStackSlotLimit) {
-        heapSlots.reset(new OmniSubOpStringRef[static_cast<size_t>(numRows)]);
+        heapSlots.reset(new (std::nothrow)
+                OmniSubOpStringRef[static_cast<size_t>(numRows)]);
+        if (heapSlots == nullptr) {
+            return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+        }
         slots = heapSlots.get();
     }
 
