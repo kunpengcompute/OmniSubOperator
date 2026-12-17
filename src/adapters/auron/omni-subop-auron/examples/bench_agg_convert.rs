@@ -695,6 +695,76 @@ fn main() {
             int64_column((0..batch_rows() as i64).map(|value| (value % 11 != 0).then_some(value)).collect()),
         ],
     );
+    // The other key shapes of the TPC-DS queries that the micro-operator takes
+    // over (counted in the sweep of 2026-12-12): strings of the lengths usual
+    // in TPC-DS and small integers.
+    let strings = |len: usize, distinct: usize| string_array(&make(batch_rows(), distinct, len, None));
+    let int32_small = |modulo: i32| {
+        Arc::new(Int32Array::from(
+            (0..batch_rows())
+                .map(|value| Some(1 + value as i32 % modulo))
+                .collect::<Vec<_>>(),
+        )) as ArrayRef
+    };
+    let int64_key = || int64_column((0..batch_rows() as i64).map(|value| Some(value)).collect()) as ArrayRef;
+    key_dataset("shape_s2", "2 strings (11B, 25B)", &[strings(11, 50), strings(25, 200)]);
+    key_dataset(
+        "shape_s4_i1",
+        "4 strings + int64 (q22)",
+        &[strings(8, 1_000), strings(11, 50), strings(11, 50), strings(11, 20), int64_key()],
+    );
+    key_dataset(
+        "shape_s5_i2",
+        "5 strings + 2 int32",
+        &[
+            strings(8, 100),
+            strings(11, 20),
+            strings(20, 50),
+            strings(11, 50),
+            strings(25, 200),
+            int32_small(5),
+            int32_small(12),
+        ],
+    );
+    key_dataset(
+        "shape_s9_i1",
+        "9 strings + int64 (q50)",
+        &[
+            strings(11, 50),
+            strings(11, 50),
+            strings(25, 200),
+            strings(11, 20),
+            strings(11, 50),
+            strings(8, 100),
+            strings(20, 50),
+            strings(11, 12),
+            strings(11, 8),
+            int64_key(),
+        ],
+    );
+    key_dataset(
+        "shape_s1_i3",
+        "string + int64 + date32 + int32 (q39a)",
+        &[
+            strings(25, 200),
+            int64_key(),
+            Arc::new(Date32Array::from(
+                (0..batch_rows()).map(|value| Some(value as i32 % 365)).collect::<Vec<_>>(),
+            )),
+            int32_small(12),
+        ],
+    );
+    key_dataset("shape_i1", "int64 only", &[int64_key()]);
+    key_dataset(
+        "shape_i2",
+        "int32 + date32",
+        &[
+            int32_small(12),
+            Arc::new(Date32Array::from(
+                (0..batch_rows()).map(|value| Some(value as i32 % 365)).collect::<Vec<_>>(),
+            )),
+        ],
+    );
     // No string column at all.
     key_dataset(
         "fixed_only",
