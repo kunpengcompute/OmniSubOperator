@@ -34,10 +34,13 @@ enum {
     OMNI_SUBOP_ERR_SINK_UNSUPPORTED = -3,
     /* readMultiPiece returned a non-zero status. */
     OMNI_SUBOP_ERR_READ_FAILED = -4,
+    /* Defensive: an adapter's coverage decision was wrong and the kernel
+     * cannot process the handed-over columns (keyHasher). */
+    OMNI_SUBOP_ERR_UNSUPPORTED = -5,
     /* MD5 core detected an internal inconsistency that is not attributable to
-     * the caller or the accessor/sink. Added incrementally; the ESB codes
-     * above keep their published names and values. */
-    OMNI_SUBOP_ERR_INTERNAL = -5,
+     * the caller or the accessor/sink. Added incrementally; the codes above
+     * keep their published names and values. */
+    OMNI_SUBOP_ERR_INTERNAL = -6,
 };
 
 #endif // OMNI_SUBOP_ERROR_CODE_H
