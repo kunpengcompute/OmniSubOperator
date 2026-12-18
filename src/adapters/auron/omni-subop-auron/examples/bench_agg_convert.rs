@@ -308,9 +308,21 @@ fn measure_arrow(converter: &RowConverter, keys: &[&[u8]], bytes: u64) -> f64 {
 
 /// Decodes every column of `keys` in one call into the C++ half of the
 /// adapter, which is what the `AggContext` seam does.
+/// Use the trusted C++ path when `BENCH_TRUSTED=1`; otherwise the checked path.
+fn bench_trusted() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("BENCH_TRUSTED").map(|v| v == "1").unwrap_or(false))
+}
+
 fn convert_all(keys: &[&[u8]], data_types: &[DataType]) -> Vec<ArrayRef> {
     let layout = RowLayout::from_fields(data_types.iter().cloned(), ASCENDING).expect("layout");
-    let session = SubOpSession::try_new(&layout, keys).expect("applicable");
+    let session = if bench_trusted() {
+        // SAFETY: every benchmark dataset builds its keys through RowConverter.
+        unsafe { SubOpSession::try_new_trusted(&layout, keys) }
+    } else {
+        SubOpSession::try_new(&layout, keys)
+    }
+    .expect("applicable");
     session.convert_columns(data_types).expect("convert columns")
 }
 

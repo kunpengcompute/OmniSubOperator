@@ -42,9 +42,7 @@ inline uint32_t BlockValidBytes(uint8_t token)
 
 /* Encoded length of the block chain starting at `payload` (tokens included),
  * with the decoded length written to `*decoded`; -1 when the chain is
- * malformed or would read past `limit` bytes. `limit` is the number of bytes
- * readable from `payload`; the value sentinel has already been consumed by
- * the caller. */
+ * malformed or would read past `limit` bytes. */
 template <bool kDescending>
 inline int64_t BlockedChainLength(
         const uint8_t *payload,
@@ -54,10 +52,16 @@ inline int64_t BlockedChainLength(
     constexpr uint8_t kContinuation = kDescending
             ? static_cast<uint8_t>(~kBlockContinuation)
             : kBlockContinuation;
+    constexpr uint32_t kMiniBlockBytes = kMiniBlockSize + 1;
+    constexpr uint32_t kBlockBytes = kBlockSize + 1;
     uint32_t pos = 0;
     uint32_t len = 0;
+    if (limit < kMiniBlockBytes) {
+        return -1;
+    }
+    const uint32_t mini_last_pos = limit - kMiniBlockBytes;
     for (int32_t block = 0; block < kMiniBlockCount; ++block) {
-        if (limit < kMiniBlockSize + 1 || pos > limit - (kMiniBlockSize + 1)) {
+        if (pos > mini_last_pos) {
             return -1;
         }
         const uint8_t token = payload[pos + kMiniBlockSize];
@@ -67,13 +71,17 @@ inline int64_t BlockedChainLength(
                 return -1;
             }
             *decoded = len + valid;
-            return static_cast<int64_t>(pos) + kMiniBlockSize + 1;
+            return static_cast<int64_t>(pos) + kMiniBlockBytes;
         }
         len += kMiniBlockSize;
-        pos += kMiniBlockSize + 1;
+        pos += kMiniBlockBytes;
     }
+    if (limit < kBlockBytes) {
+        return -1;
+    }
+    const uint32_t block_last_pos = limit - kBlockBytes;
     for (;;) {
-        if (limit < kBlockSize + 1 || pos > limit - (kBlockSize + 1)) {
+        if (pos > block_last_pos) {
             return -1;
         }
         const uint8_t token = payload[pos + kBlockSize];
@@ -83,13 +91,12 @@ inline int64_t BlockedChainLength(
                 return -1;
             }
             *decoded = len + valid;
-            return static_cast<int64_t>(pos) + kBlockSize + 1;
+            return static_cast<int64_t>(pos) + kBlockBytes;
         }
         len += kBlockSize;
-        pos += kBlockSize + 1;
+        pos += kBlockBytes;
     }
 }
-
 } // namespace core
 } // namespace subop
 } // namespace omni

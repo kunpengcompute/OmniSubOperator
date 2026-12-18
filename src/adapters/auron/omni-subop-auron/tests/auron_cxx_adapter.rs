@@ -51,6 +51,22 @@ fn session_for(columns: &[ArrayRef], sort: SortOptions) -> SubOpSession<'static>
     SubOpSession::try_new(layout, rows).expect("applicable")
 }
 
+/// Same rows and layout as [`session_for`], but through the trusted fast path.
+fn trusted_session_for(columns: &[ArrayRef], sort: SortOptions) -> SubOpSession<'static> {
+    let rows: &'static [Vec<u8>] = Box::leak(encode_rows(columns, sort).into_boxed_slice());
+    let layout: &'static RowLayout = Box::leak(
+        RowLayout::from_fields(
+            columns.iter().map(|column| column.data_type().clone()),
+            Sort::from(sort),
+        )
+        .expect("layout")
+        .into(),
+    );
+    // SAFETY: `encode_rows` produced these rows with the matching RowConverter
+    // and no row was mutated afterwards.
+    unsafe { SubOpSession::try_new_trusted(layout, rows).expect("applicable") }
+}
+
 fn string_column(values: Vec<Option<String>>) -> ArrayRef {
     let borrowed: Vec<Option<&str>> = values.iter().map(|value| value.as_deref()).collect();
     Arc::new(StringArray::from(borrowed))
@@ -118,17 +134,24 @@ fn assert_same(actual: &ArrayRef, expected: &ArrayRef) {
     }
 }
 
-/// Every column of the key is decoded and compared with the input.
-fn round_trip(columns: Vec<ArrayRef>, descending: bool) {
-    let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
-    let session = session_for(&columns, sort_options(descending));
+fn assert_round_trip(session: &SubOpSession<'_>, columns: &[ArrayRef], data_types: &[DataType]) {
     let actual = session
-        .convert_columns(&data_types)
+        .convert_columns(data_types)
         .expect("convert columns");
     assert_eq!(actual.len(), columns.len());
-    for (actual, expected) in actual.iter().zip(&columns) {
+    for (actual, expected) in actual.iter().zip(columns) {
         assert_same(actual, expected);
     }
+}
+
+/// Every column of the key is decoded through both the checked and the trusted
+/// path and compared with the input.
+fn round_trip(columns: Vec<ArrayRef>, descending: bool) {
+    let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
+    let checked = session_for(&columns, sort_options(descending));
+    assert_round_trip(&checked, &columns, &data_types);
+    let trusted = trusted_session_for(&columns, sort_options(descending));
+    assert_round_trip(&trusted, &columns, &data_types);
 }
 
 #[test]
@@ -231,6 +254,13 @@ fn cpp_and_rust_paths_agree() {
     // Column 0 is the int64 key; the string columns follow.
     assert_same(&actual[0], &columns[0]);
     for (actual, expected) in actual[1..].iter().zip(&expected) {
+        assert_same(actual, expected);
+    }
+    let trusted = trusted_session_for(&columns, sort_options(false));
+    let trusted_actual = trusted
+        .convert_columns(&data_types)
+        .expect("trusted c++ path");
+    for (actual, expected) in trusted_actual.iter().zip(&columns) {
         assert_same(actual, expected);
     }
 }

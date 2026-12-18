@@ -31,7 +31,7 @@ use arrow_data::ArrayDataBuilder;
 use arrow_schema::DataType;
 
 use omni_subop_sys::{
-    omni_subop_auron_extract_keys, omni_subop_auron_free, OmniSubOpAuronColumn,
+    omni_subop_auron_extract_keys, omni_subop_auron_extract_keys_trusted, omni_subop_auron_free, OmniSubOpAuronColumn,
     OmniSubOpAuronColumnSpec, OMNI_SUBOP_OK,
 };
 
@@ -150,16 +150,18 @@ fn wrap(pointer: NonNull<u8>, len: usize) -> Buffer {
 /// describes every column of the key in order. The result has one entry per
 /// column, in the same order. `Err` carries the status code of the C++ side
 /// and must make the caller fall back.
-pub fn extract_keys(
+fn extract_keys_impl(
     rows: &[*const c_char],
-    row_lengths: &[i32],
+    row_lengths: Option<&[i32]>,
     kinds: &[ColumnKind],
     descending: bool,
+    trusted: bool,
 ) -> Result<Vec<CxxColumn>, i32> {
     let invalid_arg = || omni_subop_sys::OMNI_SUBOP_ERR_INVALID_ARG as i32;
-    // Keys without a fixed-width column carry no lengths (an empty slice).
-    if !row_lengths.is_empty() && rows.len() != row_lengths.len() {
-        return Err(invalid_arg());
+    if let Some(lengths) = row_lengths {
+        if rows.len() != lengths.len() {
+            return Err(invalid_arg());
+        }
     }
     let Ok(num_rows) = i32::try_from(rows.len()) else {
         return Err(invalid_arg());
@@ -177,20 +179,26 @@ pub fn extract_keys(
     // the slices stay alive for the call. On success every pointer in `out`
     // is either NULL or owned by this call.
     let status = unsafe {
-        omni_subop_auron_extract_keys(
-            rows.as_ptr(),
-            // An empty slice requests the optional un-bounded string path.
-            if row_lengths.is_empty() {
-                std::ptr::null()
-            } else {
-                row_lengths.as_ptr()
-            },
-            num_rows,
-            specs.as_ptr(),
-            num_columns,
-            i32::from(descending),
-            out.as_mut_ptr(),
-        )
+        if trusted {
+            omni_subop_auron_extract_keys_trusted(
+                rows.as_ptr(),
+                num_rows,
+                specs.as_ptr(),
+                num_columns,
+                i32::from(descending),
+                out.as_mut_ptr(),
+            )
+        } else {
+            omni_subop_auron_extract_keys(
+                rows.as_ptr(),
+                row_lengths.map_or(std::ptr::null(), |lengths| lengths.as_ptr()),
+                num_rows,
+                specs.as_ptr(),
+                num_columns,
+                i32::from(descending),
+                out.as_mut_ptr(),
+            )
+        }
     };
     if status != OMNI_SUBOP_OK as i32 {
         return Err(status);
@@ -210,6 +218,50 @@ pub fn extract_keys(
         .collect())
 }
 
+/// Calls the checked C++ adapter for a batch of grouping keys.
+///
+/// `rows` holds the arrow-row encodings (a NULL pointer is a row that is null
+/// in every column) and `row_lengths` their lengths in bytes. When non-empty,
+/// it bounds every read of the C++ side, including string sentinels and block
+/// chains. It may be empty only for all-string keys whose encodings are
+/// already trusted; the 1 MiB per-column scan cap still applies. `kinds`
+/// describes every column of the key in order. The result has one entry per
+/// column, in the same order. `Err` carries the status code of the C++ side
+/// and must make the caller fall back.
+pub fn extract_keys(
+    rows: &[*const c_char],
+    row_lengths: &[i32],
+    kinds: &[ColumnKind],
+    descending: bool,
+) -> Result<Vec<CxxColumn>, i32> {
+    extract_keys_impl(
+        rows,
+        if row_lengths.is_empty() {
+            None
+        } else {
+            Some(row_lengths)
+        },
+        kinds,
+        descending,
+        false,
+    )
+}
+
+/// Calls the trusted C++ fast path for a batch of grouping keys.
+///
+/// # Safety
+///
+/// `rows` must contain valid arrow-row encodings for `kinds`, as produced by
+/// the matching Arrow `RowConverter`. No per-row bounds checks are performed;
+/// callers with arbitrary or truncated rows must use [`extract_keys`].
+pub unsafe fn extract_keys_trusted(
+    rows: &[*const c_char],
+    kinds: &[ColumnKind],
+    descending: bool,
+) -> Result<Vec<CxxColumn>, i32> {
+    extract_keys_impl(rows, None, kinds, descending, true)
+}
+
 impl Drop for CxxColumn {
     fn drop(&mut self) {
         for pointer in [self.values, self.offsets, self.nulls].into_iter().flatten() {
@@ -220,14 +272,58 @@ impl Drop for CxxColumn {
     }
 }
 
-/// Checks the cheap structural invariants of the string offsets produced by
-/// the C++ adapter.
+/// Reads one offset from the C++ output buffer.
 ///
 /// # Safety
+/// `offsets` must point to `num_rows + 1` readable entries of the selected
+/// width and `index` must be within them.
+#[inline]
+unsafe fn offset_at(offsets: NonNull<u8>, index: usize, wide: bool) -> i64 {
+    // SAFETY: the caller guarantees the index and buffer width.
+    unsafe {
+        if wide {
+            *offsets.as_ptr().cast::<i64>().add(index)
+        } else {
+            i64::from(*offsets.as_ptr().cast::<i32>().add(index))
+        }
+    }
+}
+
+/// Checks the O(1) endpoints of the offsets chain in release builds. The C++
+/// sink writes offsets monotonically and reports any failure through its
+/// return status; a full monotonicity scan is kept for debug/test builds.
 ///
-/// `offsets` must point to `num_rows + 1` readable entries of the type
-/// selected by `wide` (i64 when true, i32 otherwise).
-unsafe fn check_offsets(
+/// # Safety
+/// `offsets` must point to `num_rows + 1` readable entries of the selected
+/// width.
+unsafe fn check_offsets_bounds(
+    offsets: NonNull<u8>,
+    num_rows: usize,
+    wide: bool,
+    values_len: usize,
+) -> Result<(), SinkError> {
+    if num_rows == 0 {
+        return Ok(());
+    }
+    // SAFETY: offsets has num_rows + 1 entries.
+    let first = unsafe { offset_at(offsets, 0, wide) };
+    // SAFETY: offsets has num_rows + 1 entries.
+    let last = unsafe { offset_at(offsets, num_rows, wide) };
+    if first != 0 || last < 0 || last as u64 != values_len as u64 {
+        return Err(SinkError::Arrow(format!(
+            "offsets endpoints {first}..{last} do not match {values_len} value bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Full monotonicity validation, compiled only when debug assertions are on.
+///
+/// # Safety
+/// `offsets` must point to `num_rows + 1` readable entries of the selected
+/// width.
+#[cfg(debug_assertions)]
+unsafe fn check_offsets_full(
     offsets: NonNull<u8>,
     num_rows: usize,
     wide: bool,
@@ -236,15 +332,8 @@ unsafe fn check_offsets(
     let count = num_rows + 1;
     let mut previous: i64 = 0;
     for index in 0..count {
-        // SAFETY: the caller guarantees `count` readable entries of the
-        // selected integer type.
-        let current = unsafe {
-            if wide {
-                *offsets.as_ptr().cast::<i64>().add(index)
-            } else {
-                i64::from(*offsets.as_ptr().cast::<i32>().add(index))
-            }
-        };
+        // SAFETY: the caller guarantees count readable entries.
+        let current = unsafe { offset_at(offsets, index, wide) };
         if current < previous {
             return Err(SinkError::Arrow(format!(
                 "offset {index} ({current}) is smaller than the previous offset ({previous})"
@@ -305,7 +394,9 @@ impl CxxColumn {
                 }
                 // SAFETY: `offsets` points to `self.num_rows + 1` entries of
                 // the width the C++ adapter allocated for this column.
-                unsafe { check_offsets(offsets, self.num_rows, wide, self.values_len)? };
+                unsafe { check_offsets_bounds(offsets, self.num_rows, wide, self.values_len)? };
+                #[cfg(debug_assertions)]
+                unsafe { check_offsets_full(offsets, self.num_rows, wide, self.values_len)? };
             }
             ColumnKind::Integer { width, .. } => {
                 let expected = self.num_rows.checked_mul(width).ok_or_else(|| {

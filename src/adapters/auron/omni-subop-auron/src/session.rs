@@ -71,7 +71,9 @@ pub struct SubOpSession<'a> {
     rows: Vec<*const c_char>,
     /// Length in bytes of every row; the C++ adapter uses them to bound every
     /// read of a fixed-width value and of a string sentinel / block chain.
+    /// Empty on a trusted session.
     row_lengths: Vec<i32>,
+    trusted: bool,
 }
 
 impl<'a> SubOpSession<'a> {
@@ -94,14 +96,48 @@ impl<'a> SubOpSession<'a> {
             .collect();
         // Every row's length is passed to the C++ side so it can bound string
         // sentinels and block chains as well as fixed-width reads.
-        let row_lengths = keys
-            .iter()
-            .map(|key| i32::try_from(key.as_ref().len()).ok())
-            .collect::<Option<Vec<i32>>>()?;
+        // Preallocate: collecting into Option<Vec<_>> does not reserve the
+        // final capacity and grew this vector from 16 B to 64 KiB with twelve
+        // reallocations for every 10,000-row batch.
+        let mut row_lengths = Vec::with_capacity(keys.len());
+        for key in keys {
+            row_lengths.push(i32::try_from(key.as_ref().len()).ok()?);
+        }
         Some(Self {
             layout,
             rows,
             row_lengths,
+            trusted: false,
+        })
+    }
+
+    /// Creates a session for rows the caller has already established are valid
+    /// arrow-row encodings for `layout`.
+    ///
+    /// # Safety
+    ///
+    /// Every element of `keys` must be a valid arrow-row encoding for `layout`
+    /// as produced by a matching `RowConverter` (including complete string
+    /// block chains and enough bytes for every fixed-width column). This
+    /// constructor skips per-row bounds checks in the C++ fast path; passing
+    /// truncated or malformed rows can cause out-of-bounds reads.
+    pub unsafe fn try_new_trusted(
+        layout: &'a RowLayout,
+        keys: &'a [impl AsRef<[u8]>],
+    ) -> Option<Self> {
+        if keys.is_empty() || !crate::applicable(layout) {
+            return None;
+        }
+        i32::try_from(keys.len()).ok()?;
+        let rows = keys
+            .iter()
+            .map(|key| key.as_ref().as_ptr() as *const c_char)
+            .collect();
+        Some(Self {
+            layout,
+            rows,
+            row_lengths: Vec::new(),
+            trusted: true,
         })
     }
 
@@ -140,12 +176,22 @@ impl<'a> SubOpSession<'a> {
                 crate::cxx::column_kind(data_type).ok_or(SubOpError::UnsupportedLayout)
             })
             .collect::<Result<_, _>>()?;
-        let columns = crate::cxx::extract_keys(
-            &self.rows,
-            &self.row_lengths,
-            &kinds,
-            self.layout.sort().descending,
-        )
+        let columns = if self.trusted {
+            unsafe {
+                crate::cxx::extract_keys_trusted(
+                    &self.rows,
+                    &kinds,
+                    self.layout.sort().descending,
+                )
+            }
+        } else {
+            crate::cxx::extract_keys(
+                &self.rows,
+                &self.row_lengths,
+                &kinds,
+                self.layout.sort().descending,
+            )
+        }
         .map_err(SubOpError::Adapter)?;
         columns
             .into_iter()

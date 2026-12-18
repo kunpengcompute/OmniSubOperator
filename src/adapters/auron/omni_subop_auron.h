@@ -112,7 +112,24 @@ OMNI_SUBOP_API int32_t omni_subop_auron_extract_keys(
         int32_t descending,
         OmniSubOpAuronColumn *out);
 
-/* Releases a buffer obtained from the function above. NULL is ignored. */
+/*
+ * Trusted fast path. Semantically identical to the checked entry with
+ * `row_lengths == NULL`, but accepted for every column type without per-row
+ * bounds checks. The caller must guarantee that every row is a valid
+ * arrow-row encoding for `columns` (for example, bytes produced by Arrow's
+ * `RowConverter`), including well-formed string block chains and enough bytes
+ * for every fixed-width column. Passing arbitrary or truncated bytes is
+ * undefined behavior; use omni_subop_auron_extract_keys for untrusted input.
+ */
+OMNI_SUBOP_API int32_t omni_subop_auron_extract_keys_trusted(
+        const char *const *rows,
+        int32_t num_rows,
+        const OmniSubOpAuronColumnSpec *columns,
+        int32_t num_columns,
+        int32_t descending,
+        OmniSubOpAuronColumn *out);
+
+/* Releases a buffer obtained from the functions above. NULL is ignored. */
 OMNI_SUBOP_API void omni_subop_auron_free(void *ptr);
 
 #ifdef __cplusplus
