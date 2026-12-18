@@ -49,7 +49,8 @@ file(GLOB OMNI_SUBOP_KERNEL_SOURCES CONFIGURE_DEPENDS
         # Per-micro-operator subdirectories under src/kernel/common/<op>/
         # keep shared headers at common/ top level; the kernel sources of
         # each micro-operator live in its own directory (e.g.
-        # common/rlev2/*.cpp). CONFIGURE_DEPENDS picks up new
+        # common/keyhasher/*.cpp, common/rlev2/*.cpp). CONFIGURE_DEPENDS
+        # picks up new
         # micro-operators dropped there with zero CMake edits.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/*/*/*.cpp)
 

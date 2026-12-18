@@ -31,4 +31,6 @@
 
 */*.iml
 
-build
+buildinstall/
+dist/
+_build/
