@@ -91,3 +91,41 @@ if(NOT TARGET velox_exec)
     include(GNUInstallDirs)
     install(TARGETS omni_subop_velox_plugin DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
 endif()
+
+# ---------------------------------------------------------------------------
+# keyHasher plugin (hash_keys_velox_plugin)
+#
+# Loading scheme: a DT_NEEDED dependency on the host libvelox.so binds the
+# plugin's velox references directly; the loader matches the SONAME against
+# the already-loaded libvelox.so instance (the JVM loads it RTLD_LOCAL, so a
+# lazy "resolved from host" plugin dies with a symbol lookup error). The
+# kernel sources are compiled into the plugin (self-contained .so).
+#
+# Requires -DVELOX_LIBRARY=<dir>/libvelox.so; the target is SKIPPED with a
+# status message when it is not provided so the plugin above still builds.
+if(VELOX_LIBRARY AND EXISTS "${VELOX_LIBRARY}")
+    set(OMNI_SUBOP_KEYHASHER_CORE_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/common/keyhasher")
+    add_library(hash_keys_velox_plugin SHARED
+        HashKeysBatchVeloxPlugin.cpp
+        ${OMNI_SUBOP_KEYHASHER_CORE_DIR}/hash_keys_batch.cpp
+        ${OMNI_SUBOP_KEYHASHER_CORE_DIR}/hash_keys_rows_batch.cpp)
+    target_compile_features(hash_keys_velox_plugin PRIVATE cxx_std_17)
+    target_include_directories(hash_keys_velox_plugin PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+    if(NOT TARGET velox_exec)
+        target_include_directories(hash_keys_velox_plugin PRIVATE ${VELOX_ROOT})
+    endif()
+    target_compile_definitions(hash_keys_velox_plugin PRIVATE
+        OMNI_SUBOP_BUILD OMNI_SUBOP_INLINE_CORE)
+    target_link_libraries(hash_keys_velox_plugin PRIVATE dl "${VELOX_LIBRARY}")
+    target_compile_options(hash_keys_velox_plugin PRIVATE -O3)
+    set_target_properties(hash_keys_velox_plugin
+        PROPERTIES PREFIX "lib"
+                   OUTPUT_NAME "hash_keys_velox_plugin"
+                   POSITION_INDEPENDENT_CODE ON)
+else()
+    message(STATUS
+        "hash_keys_velox_plugin skipped: pass -DVELOX_LIBRARY=<dir>/libvelox.so "
+        "to build it")
+endif()

@@ -32,8 +32,9 @@
 */*.iml
 
 build
+buildinstall/
 # build.sh defaults: BUILD_DIR=_build, INSTALL_PREFIX=dist
-_build
-dist
+_build/
+dist/
 # cargo build output of src/adapters/auron
 target
