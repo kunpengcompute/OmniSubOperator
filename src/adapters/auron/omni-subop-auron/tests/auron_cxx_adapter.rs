@@ -244,7 +244,7 @@ fn all_null_column_round_trips() {
 }
 
 #[test]
-fn cpp_and_rust_paths_agree() {
+fn checked_and_trusted_paths_round_trip() {
     let columns = vec![
         int64_column((0..300).map(|i| Some(i % 7)).collect()),
         string_column((0..300)
@@ -256,30 +256,12 @@ fn cpp_and_rust_paths_agree() {
                 }
             })
             .collect()),
-        string_column((0..300)
-            .map(|i| Some("y".repeat(i % 40)))
-            .collect()),
+        string_column((0..300).map(|i| Some("y".repeat(i % 40))).collect()),
         string_column((0..300).map(|_| Some(String::new())).collect()),
     ];
-    let session = session_for(&columns, sort_options(false));
-    // The reference path decodes string columns only.
-    let expected: Vec<ArrayRef> = (1..4)
-        .map(|col| session.convert_column(col, &DataType::Utf8).expect("rust path"))
-        .collect();
     let data_types: Vec<DataType> = columns.iter().map(|column| column.data_type().clone()).collect();
-    let actual = session
-        .convert_columns(&data_types)
-        .expect("c++ path");
-    // Column 0 is the int64 key; the string columns follow.
-    assert_same(&actual[0], &columns[0]);
-    for (actual, expected) in actual[1..].iter().zip(&expected) {
-        assert_same(actual, expected);
-    }
+    let checked = session_for(&columns, sort_options(false));
+    assert_round_trip(&checked, &columns, &data_types);
     let trusted = trusted_session_for(&columns, sort_options(false));
-    let trusted_actual = trusted
-        .convert_columns(&data_types)
-        .expect("trusted c++ path");
-    for (actual, expected) in trusted_actual.iter().zip(&columns) {
-        assert_same(actual, expected);
-    }
+    assert_round_trip(&trusted, &columns, &data_types);
 }

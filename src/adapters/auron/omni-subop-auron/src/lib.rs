@@ -3,48 +3,36 @@
 //!
 //! Layer map (see `docs/微算子框架Auron适配设计方案.md`):
 //!
-//! * [`row_format`] - parses arrow-row rows: skips the preceding key columns and
-//!   locates the block-encoded payload of a string column. No arrow dependency,
-//!   so the encoding rules can be tested on their own.
-//! * [`accessor`] - the `extern "C"` callbacks the kernel calls back into; they
-//!   turn located spans into `OmniSubOpStringRef`s.
-//! * [`sink`] (feature `arrow`) - the other direction: writes the kernel's
-//!   output into arrow builders.
+//! * [`row_format`] - parses/validates the arrow-row layout of grouping keys;
+//!   no arrow dependency, so the encoding rules can be tested on their own.
+//! * [`cxx`] (feature `arrow`) - the production path: one call into the C++
+//!   Auron adapter (`omni_subop_auron_extract_keys[_trusted]`), then wraps the
+//!   returned buffers as Arrow arrays without copying.
+//! * [`session`] (feature `arrow`) - owns one batch's row pointers, checked or
+//!   trusted metadata, and calls [`session::SubOpSession::convert_columns`].
 //!
-//! The callbacks also exist in C++ ([`cxx`]): `omni_subop_auron_extract_keys`
-//! is compiled together with the kernel and decodes every column of a batch
-//! in one call from Rust, which is the path the seam uses
-//! (`SubOpSession::convert_columns`). String columns go through the kernel;
-//! fixed-width columns such as integers and dates are decoded by the C++ side
-//! while each row is walked once. The Rust callbacks above are kept as the
-//! reference implementation for string columns.
+//! The C++ adapter implements the kernel's accessor/sink callbacks and the
+//! single-string fused decoder internally; the old Rust callback reference
+//! implementation was removed in the 2026-12-21 cleanup.
 //!
 //! What is *not* here on purpose: the seam itself. `AggContext` lives in the
-//! Auron repository and only calls
-//! [`applicable`] + [`accessor::Accessor`] when the `subop` cargo feature is on,
-//! so this crate stays a leaf with no dependency on Auron internals.
+//! Auron repository and calls [`applicable`] + [`SubOpSession`] when the `subop`
+//! cargo feature is on, so this crate stays a leaf with no dependency on Auron
+//! internals.
 
-pub mod accessor;
 pub mod row_format;
 
-// arrow glue: building the output array (sink) and driving one column end to end
-// (session). Inside Auron these resolve through its own arrow-rs pin.
 #[cfg(feature = "arrow")]
 pub mod cxx;
 #[cfg(feature = "arrow")]
 pub mod session;
-#[cfg(feature = "arrow")]
-pub mod sink;
 
-pub use accessor::Accessor;
 pub use row_format::{BlockedSpan, ColType, RowError, RowLayout, Sort, VarLoc, VarValue};
 
 #[cfg(feature = "arrow")]
-pub use cxx::{column_kind, ColumnKind};
+pub use cxx::{column_kind, ArrayBuildError, ColumnKind};
 #[cfg(feature = "arrow")]
 pub use session::{SubOpError, SubOpSession};
-#[cfg(feature = "arrow")]
-pub use sink::{ArrowStringSink, SinkError};
 
 /// Whether the micro-operator can serve a grouping-key layout.
 ///
@@ -55,26 +43,6 @@ pub use sink::{ArrowStringSink, SinkError};
 /// which is also the fallback for every runtime error).
 pub fn applicable(layout: &RowLayout) -> bool {
     !layout.is_empty()
-}
-
-/// Re-exported so the seam does not have to depend on the FFI crate directly.
-pub use omni_subop_sys::{
-    OmniSubOpExtractStringsArgs, OmniSubOpExtractStringsResult, OmniSubOpStringRef,
-    OMNI_SUBOP_OK,
-};
-
-/// Convenience wrapper mirroring the C entry point (see
-/// [`omni_subop_sys::extract_strings_batch`]).
-///
-/// # Safety
-///
-/// Same contract as [`omni_subop_sys::extract_strings_batch`]: `args` must be
-/// fully initialized, and every pointer and callback inside it must be valid
-/// for `args.numRows` rows and result slots.
-pub unsafe fn extract_strings_batch(
-    args: &OmniSubOpExtractStringsArgs,
-) -> (i32, OmniSubOpExtractStringsResult) {
-    unsafe { omni_subop_sys::extract_strings_batch(args) }
 }
 
 #[cfg(test)]

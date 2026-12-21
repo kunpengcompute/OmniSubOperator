@@ -1,13 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-//! One micro-operator call per string column of one arrow-row batch.
+//! One micro-operator call per batch of arrow-row grouping keys.
 //!
 //! This is the piece the Auron seam calls: it turns a batch of arrow-row keys
-//! into the arrow array of one string column, or fails so the caller can fall
-//! back to `RowConverter::convert_rows`.
+//! into the arrow arrays of all columns, or fails so the caller can fall back
+//! to `RowConverter::convert_rows`.
 //!
 //! ```ignore
 //! let Some(session) = SubOpSession::try_new(&layout, &keys) else { /* fallback */ };
-//! let array = session.convert_column(0, &DataType::Utf8)?; // ArrayRef
+//! let arrays = session.convert_columns(&data_types)?; // Vec<ArrayRef>
 //! ```
 
 use std::os::raw::c_char;
@@ -15,25 +15,14 @@ use std::os::raw::c_char;
 use arrow_array::ArrayRef;
 use arrow_schema::DataType;
 
-use omni_subop_sys::{
-    extract_strings_batch, OmniSubOpExtractStringsArgs, OMNI_SUBOP_FLAG_BLOCKED_DESCENDING,
-    OMNI_SUBOP_OK,
-};
-
-use crate::accessor::Accessor;
+use crate::cxx::ArrayBuildError;
 use crate::row_format::RowLayout;
-use crate::sink::{ArrowStringSink, SinkError};
 
 /// Why a column could not be converted; the caller logs it and falls back.
 #[derive(Debug)]
 pub enum SubOpError {
-    /// The kernel rejected the batch (accessor error, malformed payload, sink
-    /// capability mismatch, ...). Its error code is kept for the log.
-    Kernel(i32),
-    /// The output buffers or the kernel's emits did not add up.
-    Sink(SinkError),
-    /// The requested column is not a string column of this layout.
-    NotAStringColumn(usize),
+    /// The C++ buffers could not be converted into valid Arrow arrays.
+    Array(ArrayBuildError),
     /// The C++ half of the adapter rejected the batch; the status code of the
     /// C++ side is kept for the log.
     Adapter(i32),
@@ -48,9 +37,7 @@ pub enum SubOpError {
 impl std::fmt::Display for SubOpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SubOpError::Kernel(code) => write!(f, "micro-operator kernel failed with code {code}"),
-            SubOpError::Sink(error) => write!(f, "output assembly failed: {error}"),
-            SubOpError::NotAStringColumn(col) => write!(f, "column {col} is not a string column"),
+            SubOpError::Array(error) => write!(f, "output array assembly failed: {error}"),
             SubOpError::Adapter(code) => write!(f, "the C++ adapter failed with status {code}"),
             SubOpError::UnsupportedLayout => {
                 write!(f, "the row layout is not supported by the C++ adapter")
@@ -201,56 +188,7 @@ impl<'a> SubOpSession<'a> {
         columns
             .into_iter()
             .zip(data_types)
-            .map(|(column, data_type)| column.into_array(data_type).map_err(SubOpError::Sink))
+            .map(|(column, data_type)| column.into_array(data_type).map_err(SubOpError::Array))
             .collect()
-    }
-
-    /// Runs the micro-operator for one string column and returns its arrow
-    /// array. `data_type` selects `Utf8`/`LargeUtf8`/`Binary`/`LargeBinary`.
-    ///
-    /// This drives the kernel through the Rust callbacks ([`crate::accessor`],
-    /// [`crate::sink`]); it is kept as the reference implementation that the
-    /// tests and the benchmark compare against [`Self::convert_columns`]. It
-    /// only decodes string columns and only steps over fixed-width ones.
-    pub fn convert_column(
-        &self,
-        col: usize,
-        data_type: &DataType,
-    ) -> Result<ArrayRef, SubOpError> {
-        if self.layout.cols().get(col) != Some(&crate::ColType::Var) {
-            return Err(SubOpError::NotAStringColumn(col));
-        }
-        let sort = self.layout.sort();
-        let mut accessor = Accessor::new(self.layout);
-        let mut sink = ArrowStringSink::new(self.rows.len(), data_type).map_err(SubOpError::Sink)?;
-
-        let mut args: OmniSubOpExtractStringsArgs = {
-            // SAFETY: all fields accept the zero bit pattern; NULL callbacks are
-            // the ABI's "not provided" state and every field used below is set.
-            unsafe { std::mem::zeroed() }
-        };
-        args.rows = self.rows.as_ptr();
-        args.numRows = i32::try_from(self.rows.len())
-            .map_err(|_| SubOpError::UnsupportedLayout)?;
-        // For Auron this parameter means the column index.
-        args.offset = i32::try_from(col).map_err(|_| SubOpError::NotAStringColumn(col))?;
-        args.hasNulls = 0; // nulls are reported by the accessor
-        args.flags = if sort.descending {
-            OMNI_SUBOP_FLAG_BLOCKED_DESCENDING
-        } else {
-            0
-        };
-        args.accessor = accessor.as_c();
-        args.sink = sink.as_c();
-
-        // SAFETY: `rows` and the accessor/sink callbacks only reference state
-        // that outlives this call, and `numRows` matches the pointer slices.
-        let (status, _counters) = unsafe { extract_strings_batch(&args) };
-        if status != OMNI_SUBOP_OK as i32 {
-            return Err(SubOpError::Kernel(status));
-        }
-        // The kernel has returned: it only wrote into the reserved buffers, so
-        // the sink can now assemble the array.
-        sink.finish(data_type).map_err(SubOpError::Sink)
     }
 }

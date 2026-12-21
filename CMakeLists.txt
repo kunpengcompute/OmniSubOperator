@@ -114,18 +114,10 @@ endif()
 option(OMNI_SUBOP_BUILD_BENCH "Build the standalone micro-operator benchmark" OFF)
 
 if(OMNI_SUBOP_BUILD_BENCH)
-    # bench/<op>Bench.cpp: drives the kernel with C++ callbacks over the same
-    # rows the Auron adapter benchmark (src/adapters/auron) uses from Rust.
+    # bench/ExtractStringsBench.cpp: kernel-only benchmark driving the C ABI
+    # with C++ accessor/sink callbacks. No Arrow or Auron dependency.
     add_executable(omni_subop_bench bench/ExtractStringsBench.cpp)
     target_link_libraries(omni_subop_bench PRIVATE omni_subop::omni_subop)
-
-    # bench/AuronAdapterBench.cpp: the Auron adapter entry itself (compiled in from
-    # the sources), on either of its two kernel paths.
-    add_executable(omni_subop_auron_bench
-        bench/AuronAdapterBench.cpp
-        src/adapters/auron/omni_subop_auron.cpp)
-    target_include_directories(omni_subop_auron_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(omni_subop_auron_bench PRIVATE omni_subop::omni_subop)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(omni_subop_bench PRIVATE -Wall -Wextra)
     endif()

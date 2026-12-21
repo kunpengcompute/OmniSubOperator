@@ -1,55 +1,34 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 //!
-//! Wall-clock comparison of arrow's own row decoder against the micro-operator
-//! path for string grouping keys.
+//! Wall-clock comparison of Arrow's own row decoder against the Auron adapter
+//! for grouping keys.
 //!
-//! The micro-operator is timed on two paths that produce the same arrays:
-//! `micro-op full` goes through the C++ half of the adapter (one call per
-//! batch, the path the seam uses) and `micro-op rust callbacks` drives the
-//! kernel through the Rust callbacks (the reference implementation). The
-//! stage timings below are for the Rust callbacks.
+//! Normal mode runs every grouping-key shape in `main`:
+//! `micro-op full` calls the C++ half of the adapter through
+//! `SubOpSession::convert_columns` (one call per batch, the path the seam uses),
+//! and compares it with `RowConverter::convert_rows`. The micro-op session
+//! (building row pointers and metadata) is inside the timed call. Set
+//! `BENCH_TRUSTED=1` for the release trusted path; otherwise the checked path is
+//! measured.
 //!
-//! Both decoders are timed end to end for the same work: building the row
-//! pointer table, decoding, and assembling the arrow arrays. The micro-operator's
-//! `SubOpSession::try_new` used to sit outside the timed loop, which flattered
-//! it (the real seam in `AggContext` builds a session for every batch).
+//! `BENCH_STREAM=1` switches to the in-process 4-thread streaming benchmark:
+//! scattered keys, fresh batches, and a separate dropper thread for output
+//! arrays. `BENCH_LAYOUT=scatter` and `BENCH_SHUFFLE=1` affect the normal mode.
+//! `OMNI_SUBOP_FUSED_SINGLE=0` disables the single-string fused decoder.
 //!
-//! For every dataset the micro-operator path is additionally broken down into
-//! its stages, so a regression can be attributed without a profiler:
-//!
-//! * `null check only`  - the `isNullRun` callback, in 64 row runs
-//! * `classify only`    - the `getRun` callback, in 64 row runs
-//! * `scan pass only`   - the kernel's first pass (callbacks, slot array),
-//!                        stopped before the reservation
-//! * `kernel only`      - both kernel passes with a sink that does nothing:
-//!                        `full` minus this stage is the arrow sink's own cost
-//! * `arrow sink only`  - the sink's reserve / emit / finish sequence, driven
-//!                        by a plain loop instead of the kernel
-//! * `session only`     - building the row pointer table, the per-batch fixed
-//!                        cost shared by both micro-operator paths
-//! * `full`             - null check + classify + reserve + copy + offsets
+//! For a kernel-only C++ benchmark (no Arrow/Auron dependency), use
+//! `bench/ExtractStringsBench.cpp`; this example is the single Auron/Arrow
+//! integration benchmark.
 //!
 //! Run with:
 //!
 //! ```text
 //! cargo run --release --features arrow --example bench_agg_convert
-//! BENCH_ROWS=8192 cargo run --release --features arrow --example bench_agg_convert
-//! BENCH_LAYOUT=scatter cargo run ...   # every key in an allocation of its own (long keys in Auron)
-//! BENCH_SHUFFLE=1 cargo run ...         # visit the rows in random order (hash table order in Auron)
-//! ```
-//!
-//! On Linux, `perf record` + `perf report` attribute the time to functions
-//! (`perf stat` is less useful here: several of its cache counters are not
-//! supported on the target machine):
-//!
-//! ```text
-//! perf record -e cycles -- target/release/examples/bench_agg_convert
-//! perf report --no-children --sort sym
+//! BENCH_TRUSTED=1 BENCH_ROWS=10000 BENCH_LAYOUT=scatter cargo run ...
+//! BENCH_STREAM=1 BENCH_TRUSTED=1 cargo run ...
 //! ```
 
-use std::ffi::c_void;
 use std::hint::black_box;
-use std::os::raw::{c_char, c_int};
 use std::sync::{mpsc, Arc, Barrier};
 use std::time::Instant;
 
@@ -57,13 +36,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, Date32Array, Int32Array, Int64A
 use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::DataType;
 
-use omni_subop_auron::{
-    row_format::ColType, sink::ArrowStringSink, Accessor, RowLayout, Sort, SubOpSession,
-};
-use omni_subop_sys::{
-    OmniSubOpExtractStringsArgs, OmniSubOpStringRef, OmniSubOpStringSink,
-    OMNI_SUBOP_ERR_SINK_UNSUPPORTED,
-};
+use omni_subop_auron::{RowLayout, Sort, SubOpSession};
 
 /// Rows per measurement batch; override with `BENCH_ROWS`.
 ///
@@ -82,9 +55,6 @@ fn batch_rows() -> usize {
 
 /// Timed repetitions (one warm-up run is done first).
 const ITERS: usize = 20;
-/// Rows per accessor callback, the same run size the kernel uses.
-const RUN: usize = 64;
-
 const ASCENDING: Sort = Sort {
     descending: false,
     nulls_first: true,
@@ -326,216 +296,6 @@ fn convert_all(keys: &[&[u8]], data_types: &[DataType]) -> Vec<ArrayRef> {
     session.convert_columns(data_types).expect("convert columns")
 }
 
-/// The reference path: the same session driving the kernel through the Rust
-/// callbacks, one kernel call per column.
-fn convert_all_rust_callbacks(keys: &[&[u8]], columns: usize) -> Vec<ArrayRef> {
-    let layout = RowLayout::new(vec![ColType::Var; columns], ASCENDING);
-    let session = SubOpSession::try_new(&layout, keys).expect("applicable");
-    (0..columns)
-        .map(|col| session.convert_column(col, &DataType::Utf8).expect("convert column"))
-        .collect()
-}
-
-/// Stage timings of the micro-operator for string column `col` of `layout`.
-///
-/// Column 0 is the cheapest one: locating column `c` means walking columns
-/// `0..c` of every row first, so later columns cost more.
-fn breakdown(layout: &RowLayout, keys: &[&[u8]], col: usize) {
-    let stage = |name: &str| format!("micro-op {name} [col {col}]");
-    let mut pointers: Vec<*const c_char> = Vec::with_capacity(keys.len());
-    let mut indices: Vec<c_int> = Vec::with_capacity(keys.len());
-    for (index, key) in keys.iter().enumerate() {
-        pointers.push(key.as_ptr() as *const c_char);
-        indices.push(index as c_int);
-    }
-    let mut accessor = Accessor::new(layout);
-    let callbacks = accessor.as_c();
-    let is_null_run = callbacks.isNullRun.expect("accessor provides isNullRun");
-    let get_run = callbacks.getRun.expect("accessor provides getRun");
-
-    let mut nulls = vec![0u8; keys.len()];
-    let seconds = measure(|| {
-        // `isNullRun` writes its results parallel to the rows of the call, i.e.
-        // to the first `rows.len()` entries it is given, so every run gets the
-        // slice of the mask that belongs to it (the kernel uses one scratch
-        // buffer per run instead).
-        for (chunk, (rows, indices)) in pointers.chunks(RUN).zip(indices.chunks(RUN)).enumerate() {
-            let nulls_out = unsafe { nulls.as_mut_ptr().add(chunk * RUN) };
-            let status = unsafe {
-                is_null_run(
-                    callbacks.ctx,
-                    rows.as_ptr(),
-                    indices.as_ptr(),
-                    rows.len() as c_int,
-                    col as c_int,
-                    nulls_out,
-                )
-            };
-            assert!(status == 0, "null check failed in run {chunk}");
-        }
-    });
-    report(&stage("null check only"), seconds, batch_rows(), 0);
-
-    // The kernel hands `getRun` only the rows the null check kept, so the
-    // classification is measured on the same subset.
-    let live: Vec<usize> = (0..keys.len()).filter(|&k| nulls[k] == 0).collect();
-    let live_pointers: Vec<*const c_char> = live.iter().map(|&k| pointers[k]).collect();
-    let live_indices: Vec<c_int> = live.iter().map(|&k| k as c_int).collect();
-
-    let mut slots: Vec<OmniSubOpStringRef> = Vec::with_capacity(keys.len());
-    for _ in 0..keys.len() {
-        // SAFETY: all fields accept the zero bit pattern.
-        slots.push(unsafe { std::mem::zeroed() });
-    }
-    let seconds = measure(|| {
-        for (rows, indices) in live_pointers.chunks(RUN).zip(live_indices.chunks(RUN)) {
-            let kind = unsafe {
-                get_run(
-                    callbacks.ctx,
-                    rows.as_ptr(),
-                    indices.as_ptr(),
-                    rows.len() as c_int,
-                    col as c_int,
-                    slots.as_mut_ptr(),
-                )
-            };
-            if kind < 0 {
-                // Outside the timed loop: name the first row the callback rejected.
-                let get = callbacks.get.expect("accessor provides get");
-                for (row, index) in rows.iter().zip(indices) {
-                    let mut slot: OmniSubOpStringRef = unsafe { std::mem::zeroed() };
-                    let single = unsafe { get(callbacks.ctx, *row, col as c_int, &mut slot) };
-                    if single < 0 {
-                        panic!("classification failed at row {index} although its null flag is {}", nulls[*index as usize]);
-                    }
-                }
-                panic!("classification failed in a run of {} rows although every row passes on its own", rows.len());
-            }
-            black_box(kind);
-        }
-    });
-    report(&stage("classify only"), seconds, live.len(), 0);
-
-    // Scan pass only: the kernel stops right after pass 1 when the sink refuses
-    // the reservation (OMNI_SUBOP_ERR_SINK_UNSUPPORTED), so no byte is copied.
-    let sink = OmniSubOpStringSink {
-        ctx: std::ptr::null_mut(),
-        fillNotNull: None,
-        setNull: Some(noop_set_null),
-        reserve: Some(refuse_reserve),
-        emitInline: None,
-        emitOutOfLine: None,
-        setNullRun: Some(noop_set_null_run),
-        emitInlineRun: None,
-        emitOutOfLineRun: None,
-    };
-    let mut args: OmniSubOpExtractStringsArgs = unsafe { std::mem::zeroed() };
-    args.rows = pointers.as_ptr();
-    args.numRows = keys.len() as c_int;
-    args.offset = col as c_int;
-    args.hasNulls = 0;
-    args.accessor = callbacks;
-    args.sink = sink;
-    // `as_c` borrows the accessor through its address; the kernel is called
-    // while the local `accessor` is alive.
-    // SAFETY: `args` borrows only live locals of this function (keys, accessor,
-    // sink callbacks) for the duration of each call.
-    let (status, _counters) = unsafe { omni_subop_auron::extract_strings_batch(&args) };
-    assert_eq!(
-        status,
-        OMNI_SUBOP_ERR_SINK_UNSUPPORTED as i32,
-        "the scan-only sink must stop the kernel at the reservation"
-    );
-    let seconds = measure(|| {
-        let (status, _counters) = unsafe { omni_subop_auron::extract_strings_batch(&args) };
-        black_box(status);
-    });
-    report(&stage("scan pass only"), seconds, batch_rows(), 0);
-
-    // Both kernel passes with a sink that does nothing: the reservation hands
-    // out a buffer nothing is read from, and the emit callbacks are empty.
-    let mut scratch: Box<Vec<u8>> = Box::new(Vec::new());
-    *scratch = vec![0u8; keys.iter().map(|key| key.len()).sum::<usize>() + 64];
-    let ctx: *mut c_void = &mut *scratch as *mut Vec<u8> as *mut c_void;
-    args.sink = OmniSubOpStringSink {
-        ctx,
-        fillNotNull: None,
-        setNull: Some(noop_set_null),
-        reserve: Some(scratch_reserve),
-        emitInline: None,
-        emitOutOfLine: Some(noop_emit_out_of_line),
-        setNullRun: Some(noop_set_null_run),
-        emitInlineRun: None,
-        emitOutOfLineRun: Some(noop_emit_out_of_line_run),
-    };
-    let seconds = measure(|| {
-        // SAFETY: as above; `args` only references live locals of this function.
-        let (status, _counters) = unsafe { omni_subop_auron::extract_strings_batch(&args) };
-        black_box(status);
-    });
-    report(&stage("kernel only"), seconds, batch_rows(), 0);
-
-    // The arrow sink on its own: reserve, one emitOutOfLineRun per 64 rows and
-    // finish, which is the sequence the kernel drives it with.
-    let live_sizes: Vec<u32> = live
-        .iter()
-        .map(|&k| slots[k].size)
-        .collect();
-    let total: u64 = live_sizes.iter().map(|&size| u64::from(size)).sum();
-    let seconds = measure(|| {
-        let mut sink = ArrowStringSink::new(keys.len(), &DataType::Utf8).expect("utf8 sink");
-        let callbacks = sink.as_c();
-        let reserve = callbacks.reserve.expect("sink provides reserve");
-        let emit_run = callbacks.emitOutOfLineRun.expect("sink provides emitOutOfLineRun");
-        let dst = unsafe { reserve(callbacks.ctx, total) };
-        for (run, index) in live_sizes.chunks(RUN).zip(live_indices.chunks(RUN)) {
-            unsafe {
-                emit_run(
-                    callbacks.ctx,
-                    index[0],
-                    dst,
-                    run.as_ptr(),
-                    run.len() as c_int,
-                )
-            };
-        }
-        let array = sink.finish(&DataType::Utf8).expect("finish");
-        black_box(array);
-    });
-    report(&stage("arrow sink only"), seconds, batch_rows(), 0);
-}
-
-unsafe extern "C" fn noop_set_null(_ctx: *mut c_void, _index: c_int) {}
-
-unsafe extern "C" fn noop_set_null_run(_ctx: *mut c_void, _first_index: c_int, _num_rows: c_int) {}
-
-unsafe extern "C" fn refuse_reserve(_ctx: *mut c_void, _total_bytes: u64) -> *mut c_char {
-    std::ptr::null_mut()
-}
-
-/// Returns the scratch buffer behind `ctx`; sized once, before the timing.
-unsafe extern "C" fn scratch_reserve(ctx: *mut c_void, _total_bytes: u64) -> *mut c_char {
-    let scratch = unsafe { &mut *(ctx as *mut Vec<u8>) };
-    scratch.as_mut_ptr() as *mut c_char
-}
-
-unsafe extern "C" fn noop_emit_out_of_line(
-    _ctx: *mut c_void,
-    _index: c_int,
-    _dst: *const c_char,
-    _size: u32,
-) {
-}
-
-unsafe extern "C" fn noop_emit_out_of_line_run(
-    _ctx: *mut c_void,
-    _first_index: c_int,
-    _first_dst: *const c_char,
-    _sizes: *const u32,
-    _num_rows: c_int,
-) {
-}
-
 /// One all-string schema: arrow decodes every column, the micro-operator
 /// decodes every column.
 fn all_string_dataset(name: &str, shape: &str, columns: &[Vec<Option<String>>], bytes: u64) {
@@ -567,28 +327,7 @@ fn all_string_dataset(name: &str, shape: &str, columns: &[Vec<Option<String>>], 
         black_box(decoded);
     });
     report("micro-op full", micro, batch_rows(), bytes);
-    let rust_callbacks = measure(|| {
-        let decoded = convert_all_rust_callbacks(&keys, columns.len());
-        black_box(decoded);
-    });
-    report("micro-op rust callbacks", rust_callbacks, batch_rows(), bytes);
-
-    // The per-batch fixed cost shared by both micro-op paths: building the row
-    // pointer table. The standalone C++ benchmark (bench/ExtractStringsBench.cpp)
-    // does not include it.
-    let layout = RowLayout::new(vec![ColType::Var; columns.len()], ASCENDING);
-    let session_only = measure(|| {
-        let session = SubOpSession::try_new(&layout, &keys).expect("applicable");
-        // The whole session, so that building the row table cannot be elided.
-        black_box(&session);
-    });
-    report("micro-op session only", session_only, batch_rows(), 0);
     report_ratio(arrow, micro.0);
-
-    let layout = RowLayout::new(vec![ColType::Var; columns.len()], ASCENDING);
-    for col in 0..columns.len() {
-        breakdown(&layout, &keys, col);
-    }
 }
 
 /// A dataset of arbitrary columns: arrow and the micro-operator both decode

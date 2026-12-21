@@ -1,30 +1,24 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
- * Description: standalone benchmark of the string micro-operator with C++ callbacks
+ * Description: standalone kernel-only benchmark of the string micro-operator
  *
- * The Auron adapter (src/adapters/auron) drives the kernel from Rust: the
- * accessor and the sink are Rust functions called through the C ABI. This
- * program drives the very same kernel with C++ callbacks over the same
- * arrow-row bytes, so the difference to `bench_agg_convert` is the cost of
- * the Rust adapter layer.
+ * This program drives omni_subop_extract_strings_batch directly through its
+ * C ABI with C++ accessor/sink callbacks. It does not use Arrow, Rust, or any
+ * engine adapter, so it answers kernel-layer questions:
  *
- * Three decoders are timed on identical rows:
+ *   1. full kernel + C++ accessor + C++ sink
+ *   2. scan pass only (the kernel stops when the sink refuses reserve)
+ *   3. direct loop (one-pass decode into output buffers, a floor)
  *
- *   1. kernel + C++ accessor + C++ sink   - the micro-operator without Rust
- *   2. scan pass only                     - the kernel stops when the sink
- *                                            refuses the reservation
- *   3. direct loop                        - no kernel: one pass that decodes
- *                                            the blocks straight into the
- *                                            output buffers (a floor)
- *
- * Compare 1 with "micro-op full" of the Rust benchmark, run on the same
- * machine at the same time; "arrow convert_rows" of that benchmark is the
- * reference decoder.
+ * Auron integration and Arrow comparison are benchmarked separately by
+ * `src/adapters/auron/omni-subop-auron/examples/bench_agg_convert.rs`.
  *
  * Build (off by default):
  *   cmake -S . -B _build/build -DCMAKE_BUILD_TYPE=Release -DOMNI_SUBOP_BUILD_BENCH=ON
  *   cmake --build _build/build -j32
  *   taskset -c 8-15 _build/build/bench/omni_subop_bench
+ *
+ * `BENCH_ROWS` overrides the batch size (default 65536).
  */
 
 #include "kernel/extract_strings_batch.h"
@@ -50,8 +44,7 @@ constexpr int32_t kIterations = 20;
 
 /* ----------------------------- data generation ----------------------------- */
 
-/* Same generator as bench_agg_convert.rs, so the decoded strings are the
- * same. */
+/* Deterministic generator for the kernel-only datasets. */
 struct Lcg {
     uint64_t state;
     uint64_t next()
@@ -414,8 +407,7 @@ int main()
             }
         };
 
-        /* Both timed paths allocate their output buffers per call, like the
-         * Rust sink does. */
+        /* Both timed paths allocate their output buffers per call. */
         double kernelOnly;
         {
             reset(false);

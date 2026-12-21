@@ -1,14 +1,11 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 //! The C++ half of the Auron adapter.
 //!
-//! The kernel reads rows and writes its output through callbacks. With the
-//! callbacks written in Rust (see [`crate::accessor`] and [`crate::sink`]) a
-//! batch costs two calls across the language boundary per 64 rows, and every
-//! row is parsed inside those callbacks. `omni_subop_auron_extract_keys()`
-//! is the alternative used by the seam: string columns go through the kernel
-//! with callbacks written in C++, compiled together with it, and fixed-width
-//! columns (integers, dates, timestamps, booleans) are decoded by the C++
-//! side while each row is walked once. Rust makes one call per batch.
+//! The C++ adapter (`omni_subop_auron.cpp`) implements the kernel's
+//! accessor/sink callbacks and the single-string fused decoder, compiled
+//! together with the kernel. String columns go through the kernel; fixed-width
+//! columns (integers, dates, timestamps, booleans) are decoded by the C++ side
+//! while each row is walked once. Rust makes one call per batch.
 //!
 //! This module is the thin Rust side of that call. It turns the column types
 //! into the description the C++ adapter expects, hands over the row pointers
@@ -16,9 +13,8 @@
 //! copying them: each buffer stays where the C++ side allocated it and is
 //! released through `omni_subop_auron_free()` when arrow drops it.
 //!
-//! The Rust callbacks are kept as the reference implementation for string
-//! columns: the tests compare both paths against arrow's own decoder, and the
-//! benchmark times them side by side.
+//! The old Rust callbacks (`accessor.rs` / `sink.rs`) were removed in the
+//! 2026-12-21 cleanup; the C++ adapter is the only implementation now.
 
 use std::ffi::c_void;
 use std::os::raw::c_char;
@@ -34,8 +30,6 @@ use omni_subop_sys::{
     omni_subop_auron_extract_keys, omni_subop_auron_extract_keys_trusted, omni_subop_auron_free, OmniSubOpAuronColumn,
     OmniSubOpAuronColumnSpec, OMNI_SUBOP_OK,
 };
-
-use crate::sink::SinkError;
 
 /* Column kinds of the C++ adapter (OMNI_SUBOP_AURON_* in its header). */
 const STRING32: i32 = 0;
@@ -93,6 +87,29 @@ pub fn column_kind(data_type: &DataType) -> Option<ColumnKind> {
         _ => None,
     }
 }
+
+/// Errors that occur while turning C++-produced buffers into Arrow arrays.
+/// The caller treats them as fallback triggers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayBuildError {
+    /// The C++ column reported a type the adapter does not produce.
+    UnsupportedType(DataType),
+    /// Arrow rejected the assembled buffers.
+    Arrow(String),
+}
+
+impl std::fmt::Display for ArrayBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArrayBuildError::UnsupportedType(data_type) => {
+                write!(f, "unsupported output type {data_type:?}")
+            }
+            ArrayBuildError::Arrow(message) => write!(f, "arrow rejected the buffers: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ArrayBuildError {}
 
 /// One decoded column, backed by memory the C++ adapter allocated.
 ///
@@ -307,7 +324,7 @@ unsafe fn check_offsets_bounds(
     num_rows: usize,
     wide: bool,
     values_len: usize,
-) -> Result<(), SinkError> {
+) -> Result<(), ArrayBuildError> {
     if num_rows == 0 {
         return Ok(());
     }
@@ -316,7 +333,7 @@ unsafe fn check_offsets_bounds(
     // SAFETY: offsets has num_rows + 1 entries.
     let last = unsafe { offset_at(offsets, num_rows, wide) };
     if first != 0 || last < 0 || last as u64 != values_len as u64 {
-        return Err(SinkError::Arrow(format!(
+        return Err(ArrayBuildError::Arrow(format!(
             "offsets endpoints {first}..{last} do not match {values_len} value bytes"
         )));
     }
@@ -334,21 +351,21 @@ unsafe fn check_offsets_full(
     num_rows: usize,
     wide: bool,
     values_len: usize,
-) -> Result<(), SinkError> {
+) -> Result<(), ArrayBuildError> {
     let count = num_rows + 1;
     let mut previous: i64 = 0;
     for index in 0..count {
         // SAFETY: the caller guarantees count readable entries.
         let current = unsafe { offset_at(offsets, index, wide) };
         if current < previous {
-            return Err(SinkError::Arrow(format!(
+            return Err(ArrayBuildError::Arrow(format!(
                 "offset {index} ({current}) is smaller than the previous offset ({previous})"
             )));
         }
         previous = current;
     }
     if previous as u64 != values_len as u64 {
-        return Err(SinkError::Arrow(format!(
+        return Err(ArrayBuildError::Arrow(format!(
             "last offset {previous} does not match {values_len} value bytes"
         )));
     }
@@ -360,9 +377,9 @@ impl CxxColumn {
     ///
     /// `data_type` must be a type [`column_kind`] maps to the kind this
     /// column was decoded with; anything else is rejected.
-    pub fn into_array(mut self, data_type: &DataType) -> Result<ArrayRef, SinkError> {
+    pub fn into_array(mut self, data_type: &DataType) -> Result<ArrayRef, ArrayBuildError> {
         if column_kind(data_type) != Some(self.kind) {
-            return Err(SinkError::UnsupportedType(data_type.clone()));
+            return Err(ArrayBuildError::UnsupportedType(data_type.clone()));
         }
         if self.num_rows == 0 {
             return Ok(arrow_array::array::new_empty_array(data_type));
@@ -376,25 +393,25 @@ impl CxxColumn {
         // raw pointer producer, so a broken offsets chain or wrong buffer
         // length must fail here instead of reaching arrow's unchecked builder.
         if self.null_count > self.num_rows {
-            return Err(SinkError::Arrow(format!(
+            return Err(ArrayBuildError::Arrow(format!(
                 "null count {} exceeds {} rows",
                 self.null_count, self.num_rows
             )));
         }
         if self.null_count > 0 && self.nulls.is_none() {
-            return Err(SinkError::Arrow(
+            return Err(ArrayBuildError::Arrow(
                 "column reports nulls but has no validity bitmap".to_string(),
             ));
         }
         match self.kind {
             ColumnKind::String { wide } => {
                 let Some(offsets) = self.offsets else {
-                    return Err(SinkError::Arrow(
+                    return Err(ArrayBuildError::Arrow(
                         "string column has no offsets buffer".to_string(),
                     ));
                 };
                 if self.values_len != 0 && self.values.is_none() {
-                    return Err(SinkError::Arrow(
+                    return Err(ArrayBuildError::Arrow(
                         "string column has bytes but no values buffer".to_string(),
                     ));
                 }
@@ -406,10 +423,10 @@ impl CxxColumn {
             }
             ColumnKind::Integer { width, .. } => {
                 let expected = self.num_rows.checked_mul(width).ok_or_else(|| {
-                    SinkError::Arrow("value buffer length overflow".to_string())
+                    ArrayBuildError::Arrow("value buffer length overflow".to_string())
                 })?;
                 if self.values.is_none() || self.values_len != expected {
-                    return Err(SinkError::Arrow(format!(
+                    return Err(ArrayBuildError::Arrow(format!(
                         "integer column has {} value bytes, expected {expected}",
                         self.values_len
                     )));
@@ -418,7 +435,7 @@ impl CxxColumn {
             ColumnKind::Boolean => {
                 let expected = bits_len(self.num_rows);
                 if self.values.is_none() || self.values_len != expected {
-                    return Err(SinkError::Arrow(format!(
+                    return Err(ArrayBuildError::Arrow(format!(
                         "boolean column has {} value bytes, expected {expected}",
                         self.values_len
                     )));
@@ -459,7 +476,7 @@ impl CxxColumn {
         // Debug builds (and so the tests) still pay for the full validation.
         #[cfg(debug_assertions)]
         data.validate_full()
-            .map_err(|error| SinkError::Arrow(error.to_string()))?;
+            .map_err(|error| ArrayBuildError::Arrow(error.to_string()))?;
         Ok(make_array(data))
     }
 }
