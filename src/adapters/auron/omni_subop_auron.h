@@ -120,6 +120,12 @@ OMNI_SUBOP_API int32_t omni_subop_auron_extract_keys(
  * `RowConverter`), including well-formed string block chains and enough bytes
  * for every fixed-width column. Passing arbitrary or truncated bytes is
  * undefined behavior; use omni_subop_auron_extract_keys for untrusted input.
+ *
+ * `input_bytes_hint` is an allocation hint for the decoded string bytes of the
+ * batch, normally the sum of the encoded row lengths. It is not a safety invariant:
+ * a single-string schema uses it to size the output buffer and decode/copy in one
+ * pass without a temporary per-row slot array. A too-small hint makes the fused
+ * path fail and fall back; 0 keeps the generic two-pass kernel.
  */
 OMNI_SUBOP_API int32_t omni_subop_auron_extract_keys_trusted(
         const char *const *rows,
@@ -127,6 +133,7 @@ OMNI_SUBOP_API int32_t omni_subop_auron_extract_keys_trusted(
         const OmniSubOpAuronColumnSpec *columns,
         int32_t num_columns,
         int32_t descending,
+        uint64_t input_bytes_hint,
         OmniSubOpAuronColumn *out);
 
 /* Releases a buffer obtained from the functions above. NULL is ignored. */

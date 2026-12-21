@@ -163,6 +163,25 @@ fn single_string_column_round_trips() {
 }
 
 #[test]
+fn single_string_column_all_null_and_all_empty_round_trip() {
+    for descending in [false, true] {
+        round_trip(vec![string_column(vec![None; 37])], descending);
+        round_trip(
+            vec![string_column(vec![Some(String::new()); 37])],
+            descending,
+        );
+    }
+}
+#[test]
+fn single_large_string_column_round_trips() {
+    let values = varied_strings(4);
+    let borrowed: Vec<Option<&str>> = values.iter().map(|value| value.as_deref()).collect();
+    let column = Arc::new(LargeStringArray::from(borrowed)) as ArrayRef;
+    for descending in [false, true] {
+        round_trip(vec![column.clone()], descending);
+    }
+}
+#[test]
 fn several_string_columns_round_trip() {
     for descending in [false, true] {
         let columns = vec![

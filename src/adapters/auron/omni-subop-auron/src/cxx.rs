@@ -149,13 +149,16 @@ fn wrap(pointer: NonNull<u8>, len: usize) -> Buffer {
 /// already trusted; the 1 MiB per-column scan cap still applies. `kinds`
 /// describes every column of the key in order. The result has one entry per
 /// column, in the same order. `Err` carries the status code of the C++ side
-/// and must make the caller fall back.
+/// and must make the caller fall back. input_bytes_hint is the sum of the
+/// encoded row lengths, used to size the single-string fused output buffer.
+
 fn extract_keys_impl(
     rows: &[*const c_char],
     row_lengths: Option<&[i32]>,
     kinds: &[ColumnKind],
     descending: bool,
     trusted: bool,
+    input_bytes_hint: u64,
 ) -> Result<Vec<CxxColumn>, i32> {
     let invalid_arg = || omni_subop_sys::OMNI_SUBOP_ERR_INVALID_ARG as i32;
     if let Some(lengths) = row_lengths {
@@ -186,6 +189,7 @@ fn extract_keys_impl(
                 specs.as_ptr(),
                 num_columns,
                 i32::from(descending),
+                input_bytes_hint,
                 out.as_mut_ptr(),
             )
         } else {
@@ -244,6 +248,7 @@ pub fn extract_keys(
         kinds,
         descending,
         false,
+        0,
     )
 }
 
@@ -258,8 +263,9 @@ pub unsafe fn extract_keys_trusted(
     rows: &[*const c_char],
     kinds: &[ColumnKind],
     descending: bool,
+    input_bytes_hint: u64,
 ) -> Result<Vec<CxxColumn>, i32> {
-    extract_keys_impl(rows, None, kinds, descending, true)
+    extract_keys_impl(rows, None, kinds, descending, true, input_bytes_hint)
 }
 
 impl Drop for CxxColumn {

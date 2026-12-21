@@ -50,10 +50,10 @@
 use std::ffi::c_void;
 use std::hint::black_box;
 use std::os::raw::{c_char, c_int};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Barrier};
 use std::time::Instant;
 
-use arrow_array::{ArrayRef, BooleanArray, Date32Array, Int32Array, Int64Array, StringArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, Date32Array, Int32Array, Int64Array, StringArray};
 use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::DataType;
 
@@ -625,11 +625,309 @@ fn key_dataset(name: &str, shape: &str, columns: &[ArrayRef]) {
     report_ratio(arrow, micro.0);
 }
 
+fn stream_enabled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("BENCH_STREAM").map(|v| v == "1").unwrap_or(false))
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// One scattered key owned by the streaming benchmark: a single allocation with
+/// a varying leading offset, like Auron's heap-backed `SmallVec<u8, 24>` keys.
+struct StreamKey {
+    buf: Box<[u8]>,
+    start: usize,
+    len: usize,
+}
+
+impl AsRef<[u8]> for StreamKey {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+}
+
+struct StreamBatch {
+    keys: Vec<StreamKey>,
+}
+
+#[derive(Clone, Copy)]
+enum StreamMode {
+    Arrow,
+    MicroOp,
+}
+
+fn stream_data_types() -> [DataType; 1] {
+    [DataType::Utf8]
+}
+
+fn make_stream_batches(batch_count: usize, rows: usize) -> Vec<StreamBatch> {
+    let converter = RowConverter::new(vec![SortField::new(DataType::Utf8)])
+        .expect("row converter");
+    let mut rng = Lcg(0x5CA7_0001);
+    let mut batches = Vec::with_capacity(batch_count);
+    for batch_id in 0..batch_count {
+        let values: Vec<String> = (0..rows)
+            .map(|row| {
+                let id = batch_id * rows + row;
+                format!(
+                    "{}_{}_{}",
+                    1_000_000 + (id * 7919) % 59_000_000,
+                    1 + id % 99_991,
+                    "x".repeat(88)
+                )
+            })
+            .collect();
+        let refs: Vec<Option<&str>> = values.iter().map(|value| Some(value.as_str())).collect();
+        let array: ArrayRef = Arc::new(StringArray::from(refs));
+        let encoded = converter
+            .convert_columns(&[array])
+            .expect("encode stream rows");
+        let mut keys = Vec::with_capacity(rows);
+        for row in encoded.iter() {
+            let bytes = row.as_ref();
+            let offset = (rng.next() >> 33) as usize % 64;
+            let mut holder = vec![0u8; offset + bytes.len()];
+            holder[offset..offset + bytes.len()].copy_from_slice(bytes);
+            keys.push(StreamKey {
+                buf: holder.into_boxed_slice(),
+                start: offset,
+                len: bytes.len(),
+            });
+        }
+        batches.push(StreamBatch { keys });
+    }
+    batches
+}
+
+fn decode_arrow_batch(converter: &RowConverter, keys: &[StreamKey]) -> Vec<ArrayRef> {
+    let parser = converter.parser();
+    converter
+        .convert_rows(keys.iter().map(|key| parser.parse(key.as_ref())))
+        .expect("arrow decode")
+}
+
+fn decode_micro_batch(
+    layout: &RowLayout,
+    keys: &[StreamKey],
+    data_types: &[DataType],
+    trusted: bool,
+) -> Vec<ArrayRef> {
+    let session = if trusted {
+        // SAFETY: every stream key is built through the matching RowConverter.
+        unsafe { SubOpSession::try_new_trusted(layout, keys) }
+    } else {
+        SubOpSession::try_new(layout, keys)
+    }
+    .expect("micro-op applicable");
+    session
+        .convert_columns(data_types)
+        .expect("micro-op decode")
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).expect("timing is never NaN"));
+    values[values.len() / 2]
+}
+
+/// Runs one mode with several threads in the same process. Output arrays are
+/// handed to a separate dropper thread, mirroring an executor consumer that
+/// frees a downstream batch on another task thread.
+fn run_stream_round(
+    pool: &[StreamBatch],
+    mode: StreamMode,
+    threads: usize,
+    passes: usize,
+    trusted: bool,
+    reverse: bool,
+) -> (f64, usize) {
+    let barrier = Arc::new(Barrier::new(threads + 1));
+    let (sender, receiver) = mpsc::sync_channel::<Vec<ArrayRef>>(32);
+    let mut total_rows = 0usize;
+    let mut first_start: Option<Instant> = None;
+    let mut last_end: Option<Instant> = None;
+
+    std::thread::scope(|scope| {
+        let dropper = scope.spawn(move || {
+            while let Ok(decoded) = receiver.recv() {
+                black_box(&decoded);
+                drop(decoded);
+            }
+        });
+
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let sender = sender.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(scope.spawn(move || -> (usize, Instant, Instant) {
+                let converter =
+                    RowConverter::new(vec![SortField::new(DataType::Utf8)])
+                        .expect("row converter");
+                let data_types = stream_data_types();
+                let layout =
+                    RowLayout::from_fields(data_types.iter().cloned(), ASCENDING)
+                        .expect("layout");
+                barrier.wait();
+                let started = Instant::now();
+
+                let mut rows = 0usize;
+                for pass in 0..passes {
+                    let worker = (tid + pass * 17) % threads;
+                    let mut indices: Vec<usize> =
+                        (worker..pool.len()).step_by(threads).collect();
+                    if reverse {
+                        indices.reverse();
+                    }
+                    for index in indices {
+                        let batch = &pool[index];
+                        let decoded = match mode {
+                            StreamMode::Arrow => decode_arrow_batch(&converter, &batch.keys),
+                            StreamMode::MicroOp => decode_micro_batch(
+                                &layout,
+                                &batch.keys,
+                                &data_types,
+                                trusted,
+                            ),
+                        };
+                        rows += batch.keys.len();
+                        sender.send(decoded).expect("dropper alive");
+                    }
+                }
+                (rows, started, Instant::now())
+            }));
+        }
+        drop(sender);
+        barrier.wait();
+
+        for handle in handles {
+            let (rows, started, ended) = handle.join().expect("stream worker");
+            total_rows += rows;
+            first_start = Some(match first_start {
+                Some(value) => value.min(started),
+                None => started,
+            });
+            last_end = Some(match last_end {
+                Some(value) => value.max(ended),
+                None => ended,
+            });
+        }
+        dropper.join().expect("stream dropper");
+    });
+
+    let elapsed = last_end
+        .expect("at least one worker")
+        .duration_since(first_start.expect("at least one start"))
+        .as_secs_f64();
+    (elapsed, total_rows)
+}
+fn run_stream_bench() {
+    let rows = env_usize("BENCH_ROWS", 10_000);
+    let threads = env_usize("BENCH_STREAM_THREADS", 4);
+    let batch_count = env_usize("BENCH_STREAM_BATCHES", 256);
+    let passes = env_usize("BENCH_STREAM_PASSES", 32);
+    let rounds = env_usize("BENCH_STREAM_ROUNDS", 3);
+    let trusted = bench_trusted();
+    assert!(threads > 0, "BENCH_STREAM_THREADS must be positive");
+    assert!(passes > 0, "BENCH_STREAM_PASSES must be positive");
+    assert!(rounds > 0, "BENCH_STREAM_ROUNDS must be positive");
+    assert!(
+        batch_count >= threads,
+        "BENCH_STREAM_BATCHES must be at least BENCH_STREAM_THREADS"
+    );
+
+    println!(
+        "stream benchmark: rows={rows} batches={batch_count} threads={threads} passes={passes} rounds={rounds} path={} layout=scatter shuffle=off",
+        if trusted { "trusted" } else { "checked" }
+    );
+    println!(
+        "building {} scattered batches ({} rows)...",
+        batch_count,
+        batch_count * rows
+    );
+    let pool = make_stream_batches(batch_count, rows);
+
+    // One correctness check before timing.
+    let converter = RowConverter::new(vec![SortField::new(DataType::Utf8)])
+        .expect("row converter");
+    let data_types = stream_data_types();
+    let layout = RowLayout::from_fields(data_types.iter().cloned(), ASCENDING)
+        .expect("layout");
+    let arrow_check = decode_arrow_batch(&converter, &pool[0].keys);
+    let micro_check = decode_micro_batch(&layout, &pool[0].keys, &data_types, trusted);
+    let arrow_values = arrow_check[0]
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("arrow utf8");
+    let micro_values = micro_check[0]
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("micro-op utf8");
+    assert_eq!(arrow_values.len(), micro_values.len());
+    for index in 0..arrow_values.len() {
+        assert_eq!(arrow_values.is_null(index), micro_values.is_null(index));
+        if !arrow_values.is_null(index) {
+            assert_eq!(arrow_values.value(index), micro_values.value(index));
+        }
+    }
+    drop(arrow_check);
+    drop(micro_check);
+
+    let expected_rows = batch_count * rows * passes;
+    let mut arrow_samples = Vec::with_capacity(rounds);
+    let mut micro_samples = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let arrow_first = round % 2 == 0;
+        let (arrow, micro) = if arrow_first {
+            let arrow = run_stream_round(&pool, StreamMode::Arrow, threads, passes, trusted, false);
+            let micro = run_stream_round(&pool, StreamMode::MicroOp, threads, passes, trusted, true);
+            (arrow, micro)
+        } else {
+            let micro = run_stream_round(&pool, StreamMode::MicroOp, threads, passes, trusted, false);
+            let arrow = run_stream_round(&pool, StreamMode::Arrow, threads, passes, trusted, true);
+            (arrow, micro)
+        };
+        println!(
+            "  round {}: arrow {:.3}s micro-op {:.3}s ratio {:.2}x",
+            round + 1,
+            arrow.0,
+            micro.0,
+            arrow.0 / micro.0
+        );
+        arrow_samples.push(arrow.0);
+        micro_samples.push(micro.0);
+        assert_eq!(arrow.1, expected_rows);
+        assert_eq!(micro.1, expected_rows);
+    }
+    let arrow_median = median(arrow_samples);
+    let micro_median = median(micro_samples);
+    let ns_per_row = |seconds: f64| seconds * 1e9 * threads as f64 / expected_rows as f64;
+    let mrows_per_s = |seconds: f64| expected_rows as f64 / seconds / 1e6;
+    println!(
+        "  median: arrow {:.3}s ({:.1} ns/row, {:.1} Mrow/s) micro-op {:.3}s ({:.1} ns/row, {:.1} Mrow/s) ratio {:.2}x",
+        arrow_median,
+        ns_per_row(arrow_median),
+        mrows_per_s(arrow_median),
+        micro_median,
+        ns_per_row(micro_median),
+        mrows_per_s(micro_median),
+        arrow_median / micro_median
+    );
+}
+
 fn int64_column(values: Vec<Option<i64>>) -> ArrayRef {
     Arc::new(Int64Array::from(values))
 }
 
 fn main() {
+    if stream_enabled() {
+        run_stream_bench();
+        return;
+    }
+
     println!(
         "rows per batch: {}, iterations: {ITERS}, reference: RowConverter::convert_rows\n", batch_rows()
     );

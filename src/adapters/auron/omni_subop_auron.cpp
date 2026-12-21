@@ -33,6 +33,7 @@
 #include "kernel/common/error_code.h"
 #include "kernel/extract_columns_batch.h"
 #include "kernel/extract_strings_batch.h"
+#include "kernel/ExtractStringsBatchCore.h"
 
 namespace {
 
@@ -793,6 +794,178 @@ int32_t decode_fixed_only(const KeyContext &keys, const char *const *rows, int32
     return OMNI_SUBOP_OK;
 }
 
+/* The fused path is a prototype switch for the single-string case, where the
+ * arrow-row layout is fixed and one pass can decode directly into the output.
+ * Set OMNI_SUBOP_FUSED_SINGLE=0 to compare it with the generic kernel. */
+inline bool fused_single_enabled()
+{
+    static const bool enabled = []() {
+        const char *value = std::getenv("OMNI_SUBOP_FUSED_SINGLE");
+        return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+/* Decodes one arrow-row blocked payload into `dst` while walking the block
+ * chain only once. `limit` is the number of payload bytes readable from
+ * `payload`; `max_decoded` is the remaining room in the output buffer. */
+template <bool kDescending>
+inline int64_t decode_blocked_once(
+        char *dst,
+        const uint8_t *payload,
+        uint32_t limit,
+        uint64_t max_decoded)
+{
+    constexpr uint8_t kContinuation = kDescending
+            ? static_cast<uint8_t>(~omni::subop::core::kBlockContinuation)
+            : omni::subop::core::kBlockContinuation;
+    constexpr uint32_t kMiniBytes = omni::subop::core::kMiniBlockSize + 1;
+    constexpr uint32_t kBlockBytes = omni::subop::core::kBlockSize + 1;
+    uint32_t pos = 0;
+    uint32_t decoded = 0;
+    if (limit < kMiniBytes) {
+        return -1;
+    }
+    const uint32_t mini_last_pos = limit - kMiniBytes;
+    for (int32_t block = 0; block < omni::subop::core::kMiniBlockCount; ++block) {
+        if (pos > mini_last_pos) {
+            return -1;
+        }
+        const uint8_t token = payload[pos + omni::subop::core::kMiniBlockSize];
+        if (token != kContinuation) {
+            const uint32_t valid =
+                    omni::subop::core::BlockValidBytes<kDescending>(token);
+            if (valid > omni::subop::core::kMiniBlockSize ||
+                decoded > max_decoded || valid > max_decoded - decoded) {
+                return -1;
+            }
+            omni::subop::core::CopyAndMaybeInvert<kDescending>(
+                    dst + decoded, payload + pos, valid);
+            return static_cast<int64_t>(decoded + valid);
+        }
+        if (decoded > max_decoded ||
+            omni::subop::core::kMiniBlockSize > max_decoded - decoded) {
+            return -1;
+        }
+        omni::subop::core::CopyAndMaybeInvert<kDescending>(
+                dst + decoded, payload + pos, omni::subop::core::kMiniBlockSize);
+        decoded += omni::subop::core::kMiniBlockSize;
+        pos += kMiniBytes;
+    }
+    if (limit < kBlockBytes) {
+        return -1;
+    }
+    const uint32_t block_last_pos = limit - kBlockBytes;
+    for (;;) {
+        if (pos > block_last_pos) {
+            return -1;
+        }
+        const uint8_t token = payload[pos + omni::subop::core::kBlockSize];
+        if (token != kContinuation) {
+            const uint32_t valid =
+                    omni::subop::core::BlockValidBytes<kDescending>(token);
+            if (valid > omni::subop::core::kBlockSize ||
+                decoded > max_decoded || valid > max_decoded - decoded) {
+                return -1;
+            }
+            omni::subop::core::CopyAndMaybeInvert<kDescending>(
+                    dst + decoded, payload + pos, valid);
+            return static_cast<int64_t>(decoded + valid);
+        }
+        if (decoded > max_decoded ||
+            omni::subop::core::kBlockSize > max_decoded - decoded) {
+            return -1;
+        }
+        omni::subop::core::CopyAndMaybeInvert<kDescending>(
+                dst + decoded, payload + pos, omni::subop::core::kBlockSize);
+        decoded += omni::subop::core::kBlockSize;
+        pos += kBlockBytes;
+    }
+}
+
+/* One-pass decoder for exactly one string column and no fixed-width columns.
+ * The generic kernel first writes one 24-byte OmniSubOpStringRef per row and
+ * then walks the block chains again for the emit pass. Here the arrow-row
+ * layout is known, so offsets and values are written directly in one walk. */
+template <bool kDescending, bool kChecked>
+int32_t decode_single_string_fused(
+        const char *const *rows,
+        const int32_t *row_lengths,
+        int32_t num_rows,
+        uint64_t values_capacity,
+        ColumnSink &sink)
+{
+    if (sink.offsets == nullptr) {
+        return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+    }
+    if (!sink.wide && values_capacity > static_cast<uint64_t>(INT32_MAX)) {
+        return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+    }
+    set_offset_unchecked(sink, 0, 0);
+    uint64_t written = 0;
+    for (int32_t i = 0; i < num_rows; ++i) {
+        const char *row = rows[i];
+        if (row == nullptr) {
+            sink_set_null_run(&sink, i, 1);
+            if (sink.failed) {
+                return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+            }
+            set_offset_unchecked(sink, i + 1, written);
+            continue;
+        }
+        int32_t row_length = 0;
+        if constexpr (kChecked) {
+            row_length = row_lengths[i];
+            if (row_length < 1) {
+                return OMNI_SUBOP_ERR_ACCESSOR;
+            }
+        }
+        const uint8_t sentinel = static_cast<uint8_t>(row[0]);
+        if (sentinel == kNullSentinel) {
+            sink_set_null_run(&sink, i, 1);
+            if (sink.failed) {
+                return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+            }
+            set_offset_unchecked(sink, i + 1, written);
+            continue;
+        }
+        if (sentinel == invert<kDescending>(kEmptySentinel)) {
+            set_offset_unchecked(sink, i + 1, written);
+            continue;
+        }
+        if (sentinel != invert<kDescending>(kNonEmptySentinel)) {
+            return OMNI_SUBOP_ERR_ACCESSOR;
+        }
+        const uint32_t limit = [&]() -> uint32_t {
+            if constexpr (kChecked) {
+                return chain_limit(row_length, 0);
+            } else {
+                return kMaxRowScan;
+            }
+        }();
+        if (written >= values_capacity) {
+            return OMNI_SUBOP_ERR_ACCESSOR;
+        }
+        const int64_t decoded = decode_blocked_once<kDescending>(
+                sink.values + written,
+                reinterpret_cast<const uint8_t *>(row) + 1,
+                limit,
+                values_capacity - written);
+        if (decoded < 0) {
+            return OMNI_SUBOP_ERR_ACCESSOR;
+        }
+        written += static_cast<uint64_t>(decoded);
+        set_offset_unchecked(sink, i + 1, written);
+    }
+    if (written == 0) {
+        free_aligned(sink.values);
+        sink.values = nullptr;
+    }
+    sink.values_len = written;
+    sink.written = written;
+    sink.cursor = num_rows;
+    return OMNI_SUBOP_OK;
+}
 /* The row layout, as `locate_run` needs it. */
 struct LocateContext {
     /* Bytes occupied by the fixed-width columns in front of string column j,
@@ -1061,6 +1234,7 @@ int32_t extract_keys_impl(
         const OmniSubOpAuronColumnSpec *columns,
         int32_t num_columns,
         int32_t descending,
+        uint64_t input_bytes_hint,
         OmniSubOpAuronColumn *out)
 {
     if (rows == nullptr || num_rows < 0 || num_columns < 0 ||
@@ -1200,28 +1374,76 @@ int32_t extract_keys_impl(
         keys.num_fixed = static_cast<int32_t>(fixed.size());
 
         int32_t status = OMNI_SUBOP_OK;
-        if (sinks.empty()) {
-            status = is_descending
-                    ? decode_fixed_only<true, kChecked>(keys, rows, num_rows)
-                    : decode_fixed_only<false, kChecked>(keys, rows, num_rows);
-        } else if (fixed.empty() && sinks.size() == 1) {
-            /* A single string column and nothing else: the per-column path. */
-            const int32_t specs[1] = {columns[0].kind};
-            status = extract_per_column_kernel(
-                    rows, effective_lengths, num_rows, specs, 1, string_index_of,
-                    is_descending, sinks);
-        } else {
-            /* `column_specs` of the per-column helpers: a positive entry is a
-             * fixed-width column of that many bytes, which the walk skips or
-             * decodes depending on `keys`. */
-            std::vector<int32_t> specs;
-            specs.reserve(static_cast<size_t>(num_columns));
-            for (int32_t c = 0; c < num_columns; ++c) {
-                specs.push_back(columns[c].kind <= 0 ? columns[c].kind : columns[c].width);
+        bool handled = false;
+
+        /* Single string column: decode directly into offsets and values in one
+         * walk when an upper bound for the batch's decoded bytes is known. */
+        if (fused_single_enabled() && fixed.empty() && sinks.size() == 1) {
+            uint64_t values_capacity = input_bytes_hint;
+            if constexpr (kChecked) {
+                if (row_lengths != nullptr) {
+                    values_capacity = 0;
+                    for (int32_t i = 0; i < num_rows; ++i) {
+                        if (row_lengths[i] < 0) {
+                            release_all();
+                            return OMNI_SUBOP_ERR_ACCESSOR;
+                        }
+                        values_capacity += static_cast<uint64_t>(row_lengths[i]);
+                    }
+                } else {
+                    values_capacity = 0;
+                }
             }
-            status = extract_one_pass<kChecked>(
-                    rows, effective_lengths, num_rows, specs.data(), num_columns,
-                    is_descending, sinks, fixed.empty() ? nullptr : &keys);
+            if (values_capacity > 0) {
+                ColumnSink &sink = sinks[0];
+                if (!sink.wide && values_capacity > static_cast<uint64_t>(INT32_MAX)) {
+                    release_all();
+                    return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+                }
+                sink.values = static_cast<char *>(alloc_aligned(values_capacity));
+                if (sink.values == nullptr) {
+                    release_all();
+                    return OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+                }
+                status = is_descending
+                        ? decode_single_string_fused<true, kChecked>(
+                                  rows, effective_lengths, num_rows, values_capacity, sink)
+                        : decode_single_string_fused<false, kChecked>(
+                                  rows, effective_lengths, num_rows, values_capacity, sink);
+                if (status == OMNI_SUBOP_OK) {
+                    open_run(sink, num_rows);
+                    if (sink.failed) {
+                        status = OMNI_SUBOP_ERR_SINK_UNSUPPORTED;
+                    }
+                }
+                handled = true;
+            }
+        }
+
+        if (!handled) {
+            if (sinks.empty()) {
+                status = is_descending
+                        ? decode_fixed_only<true, kChecked>(keys, rows, num_rows)
+                        : decode_fixed_only<false, kChecked>(keys, rows, num_rows);
+            } else if (fixed.empty() && sinks.size() == 1) {
+                /* A single string column and nothing else: the per-column path. */
+                const int32_t specs[1] = {columns[0].kind};
+                status = extract_per_column_kernel(
+                        rows, effective_lengths, num_rows, specs, 1, string_index_of,
+                        is_descending, sinks);
+            } else {
+                /* `column_specs` of the per-column helpers: a positive entry is a
+                 * fixed-width column of that many bytes, which the walk skips or
+                 * decodes depending on `keys`. */
+                std::vector<int32_t> specs;
+                specs.reserve(static_cast<size_t>(num_columns));
+                for (int32_t c = 0; c < num_columns; ++c) {
+                    specs.push_back(columns[c].kind <= 0 ? columns[c].kind : columns[c].width);
+                }
+                status = extract_one_pass<kChecked>(
+                        rows, effective_lengths, num_rows, specs.data(), num_columns,
+                        is_descending, sinks, fixed.empty() ? nullptr : &keys);
+            }
         }
         if (status != OMNI_SUBOP_OK) {
             release_all();
@@ -1273,7 +1495,7 @@ extern "C" int32_t omni_subop_auron_extract_keys(
         OmniSubOpAuronColumn *out)
 {
     return extract_keys_impl<true>(
-            rows, row_lengths, num_rows, columns, num_columns, descending, out);
+            rows, row_lengths, num_rows, columns, num_columns, descending, 0, out);
 }
 
 extern "C" int32_t omni_subop_auron_extract_keys_trusted(
@@ -1282,10 +1504,12 @@ extern "C" int32_t omni_subop_auron_extract_keys_trusted(
         const OmniSubOpAuronColumnSpec *columns,
         int32_t num_columns,
         int32_t descending,
+        uint64_t input_bytes_hint,
         OmniSubOpAuronColumn *out)
 {
     return extract_keys_impl<false>(
-            rows, nullptr, num_rows, columns, num_columns, descending, out);
+            rows, nullptr, num_rows, columns, num_columns, descending,
+            input_bytes_hint, out);
 }
 
 extern "C" void omni_subop_auron_free(void *ptr)

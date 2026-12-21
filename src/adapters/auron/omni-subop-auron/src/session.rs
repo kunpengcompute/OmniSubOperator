@@ -74,6 +74,7 @@ pub struct SubOpSession<'a> {
     /// Empty on a trusted session.
     row_lengths: Vec<i32>,
     trusted: bool,
+    total_key_bytes: u64,
 }
 
 impl<'a> SubOpSession<'a> {
@@ -90,23 +91,22 @@ impl<'a> SubOpSession<'a> {
         // The C++ side takes the row count as i32; reject larger batches here
         // so the conversions below cannot truncate.
         i32::try_from(keys.len()).ok()?;
-        let rows = keys
-            .iter()
-            .map(|key| key.as_ref().as_ptr() as *const c_char)
-            .collect();
-        // Every row's length is passed to the C++ side so it can bound string
-        // sentinels and block chains as well as fixed-width reads.
-        // Preallocate: collecting into Option<Vec<_>> does not reserve the
-        // final capacity and grew this vector from 16 B to 64 KiB with twelve
-        // reallocations for every 10,000-row batch.
+        let mut rows = Vec::with_capacity(keys.len());
         let mut row_lengths = Vec::with_capacity(keys.len());
+        let mut total_key_bytes = 0u64;
         for key in keys {
-            row_lengths.push(i32::try_from(key.as_ref().len()).ok()?);
+            let bytes = key.as_ref();
+            total_key_bytes = total_key_bytes.checked_add(bytes.len() as u64)?;
+            rows.push(bytes.as_ptr() as *const c_char);
+            // Every row's length is passed to the C++ side so it can bound
+            // string sentinels and block chains as well as fixed-width reads.
+            row_lengths.push(i32::try_from(bytes.len()).ok()?);
         }
         Some(Self {
             layout,
             rows,
             row_lengths,
+            total_key_bytes,
             trusted: false,
         })
     }
@@ -129,14 +129,18 @@ impl<'a> SubOpSession<'a> {
             return None;
         }
         i32::try_from(keys.len()).ok()?;
-        let rows = keys
-            .iter()
-            .map(|key| key.as_ref().as_ptr() as *const c_char)
-            .collect();
+        let mut rows = Vec::with_capacity(keys.len());
+        let mut total_key_bytes = 0u64;
+        for key in keys {
+            let bytes = key.as_ref();
+            total_key_bytes = total_key_bytes.checked_add(bytes.len() as u64)?;
+            rows.push(bytes.as_ptr() as *const c_char);
+        }
         Some(Self {
             layout,
             rows,
             row_lengths: Vec::new(),
+            total_key_bytes,
             trusted: true,
         })
     }
@@ -182,6 +186,7 @@ impl<'a> SubOpSession<'a> {
                     &self.rows,
                     &kinds,
                     self.layout.sort().descending,
+                    self.total_key_bytes,
                 )
             }
         } else {
