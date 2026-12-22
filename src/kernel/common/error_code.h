@@ -24,6 +24,12 @@ enum {
      * updates buf_start/buf_end in the state and retries the remaining
      * values. */
     OMNI_SUBOP_NEED_INPUT = 1,
+    /* Success, but the ISA-L multi-buffer path failed for this batch and the
+     * kernel recomputed the affected rows with the scalar core. The output is
+     * correct: callers treat every non-negative status as success and are
+     * expected to log a warning for this value. Only produced by builds that
+     * have OMNI_HAVE_ISAL_CRYPTO_MD5. */
+    OMNI_SUBOP_OK_ISAL_FALLBACK = 2,
     /* One of: NULL args, negative numRows/resultOffset, missing rows or
      * accessor.get. */
     OMNI_SUBOP_ERR_INVALID_ARG = -1,
@@ -44,6 +50,10 @@ enum {
      * cursor may already be half-advanced, so the value must not be
      * recomputed natively (stream-sticky contract, rlev2_batch). */
     OMNI_SUBOP_ERR_CORRUPT = -6,
+    /* MD5 core detected an internal inconsistency that is not attributable to
+     * the caller or the accessor/sink. Added incrementally; the codes above
+     * keep their published names and values. */
+    OMNI_SUBOP_ERR_INTERNAL = -7,
 };
 
 #endif // OMNI_SUBOP_ERROR_CODE_H
