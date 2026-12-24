@@ -1,0 +1,7 @@
+@PACKAGE_INIT@
+
+# Capability exported so an engine can refuse to build against a package that
+# does not carry the MD5 vector path it was configured to require.
+set(OMNI_SUBOP_ISAL_CRYPTO_ENABLED "@OMNI_SUBOP_ISAL_CRYPTO_ENABLED@")
+
+include("${CMAKE_CURRENT_LIST_DIR}/omni_suboperatorTargets.cmake")
