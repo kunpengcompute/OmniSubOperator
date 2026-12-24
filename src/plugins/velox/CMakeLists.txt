@@ -182,6 +182,43 @@ if(OMNI_SUBOP_BUILD_MD5_VELOX_PLUGIN)
 endif()
 
 # ---------------------------------------------------------------------------
+# rlev2 plugin (rlev2_velox_plugin) — nextBatch-skipPending micro-operator
+#
+# Self-contained .so: the kernel core is compiled in (OMNI_SUBOP_INLINE_CORE)
+# and the plugin references no velox symbols — the RLEv2 hooks talk to the
+# engine through the neutral C struct and are installed at load time via
+# dlsym on the host libvelox.so (registerUdf runs from inside
+# libvelox.so's UdfLoader, so the host is always already loaded). No
+# DT_NEEDED on libvelox.so is required.
+add_library(rlev2_velox_plugin SHARED
+    Rlev2BatchVeloxPlugin.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/common/rlev2/rlev2_batch.cpp)
+target_compile_features(rlev2_velox_plugin PRIVATE cxx_std_17)
+target_include_directories(rlev2_velox_plugin PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+target_compile_definitions(rlev2_velox_plugin PRIVATE
+    OMNI_SUBOP_BUILD OMNI_SUBOP_INLINE_CORE)
+target_link_libraries(rlev2_velox_plugin PRIVATE ${CMAKE_DL_LIBS})
+target_compile_options(rlev2_velox_plugin PRIVATE -O3)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    # The inlined kernel core uses SVE intrinsics (see the root
+    # CMakeLists note); the flag is target-scoped because a global one
+    # breaks other targets that compile velox/xsimd headers.
+    target_compile_options(rlev2_velox_plugin PRIVATE -march=armv8.2-a+sve)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(rlev2_velox_plugin PRIVATE -Wall -Wextra)
+endif()
+set_target_properties(rlev2_velox_plugin
+    PROPERTIES PREFIX "lib"
+               OUTPUT_NAME "rlev2_velox_plugin"
+               POSITION_INDEPENDENT_CODE ON)
+
+if(NOT TARGET velox_exec)
+    include(GNUInstallDirs)
+    install(TARGETS rlev2_velox_plugin DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
+endif()
+
 # keyHasher plugin (hash_keys_velox_plugin)
 #
 # Loading scheme: a DT_NEEDED dependency on the host libvelox.so binds the

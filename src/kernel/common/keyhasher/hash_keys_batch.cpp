@@ -46,10 +46,8 @@ int32_t omni_subop_hash_keys_batch(
     }
 }
 
-uint32_t omni_subop_abi_version(void) {
-    return OMNI_SUBOP_ABI_VERSION;
-}
-
-const char* omni_subop_version_string(void) {
-    return "0.1.0";
-}
+/* The library-level version/ABI functions are defined exactly once for
+ * the whole library (rlev2_batch.cpp, reporting ABI v2 — the highest
+ * across the merged micro-operators): two per-operator definitions of
+ * the same symbols collide at link time. The declarations in this
+ * directory's version.h remain valid. */

@@ -56,7 +56,8 @@ file(GLOB OMNI_SUBOP_KERNEL_SOURCES CONFIGURE_DEPENDS
         # Per-micro-operator subdirectories under src/kernel/common/<op>/
         # keep shared headers at common/ top level; the kernel sources of
         # each micro-operator live in its own directory (e.g.
-        # common/keyhasher/*.cpp). CONFIGURE_DEPENDS picks up new
+        # common/keyhasher/*.cpp, common/rlev2/*.cpp). CONFIGURE_DEPENDS
+        # picks up new
         # micro-operators dropped there with zero CMake edits.
         ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/*/*/*.cpp)
 
@@ -151,6 +152,13 @@ endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
     target_compile_options(omni_subop PRIVATE -O3)
+    # The rlev2 batch decode/skip kernel uses SVE intrinsics and SVE is
+    # not part of the aarch64 baseline, so enable it for the library that
+    # compiles kernel sources. Scalar fallbacks remain for non-SVE
+    # builds (__ARM_FEATURE_SVE guards in rlev2_unpack.h / rlev2_core.h).
+    # The flag is deliberately target-scoped: a global -march breaks
+    # other consumers of velox/xsimd headers (the ESB plugin).
+    target_compile_options(omni_subop PRIVATE -march=armv8.2-a+sve)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
