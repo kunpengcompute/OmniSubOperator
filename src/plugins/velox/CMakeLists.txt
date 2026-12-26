@@ -236,9 +236,10 @@ if(OMNI_SUBOP_BUILD_SORT_VELOX_PLUGIN)
 
     if(NOT TARGET velox_exec)
         include(GNUInstallDirs)
+        # Next to libomni_subop, which the $ORIGIN rpath resolves.
         install(
             TARGETS omni_subop_velox_sort_plugin
-            DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
+            DESTINATION ${CMAKE_INSTALL_LIBDIR})
     endif()
 endif()
 
