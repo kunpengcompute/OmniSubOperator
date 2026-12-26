@@ -136,6 +136,15 @@ if [ -n "${INLINE_CORE}" ]; then
     CMAKE_ARGS+=(-DOMNI_SUBOP_VELOX_PLUGIN_INLINE_CORE="${INLINE_CORE}")
 fi
 
+# What the previous install left in the prefix, one path per line. It is taken
+# back out before the new install, so that files a build no longer installs do
+# not linger next to the new ones. It is read before --clean removes the build
+# directory, which holds the manifest.
+PREVIOUS_INSTALL_FILES=""
+if [ -f "${BUILD_DIR}/install_manifest.txt" ]; then
+    PREVIOUS_INSTALL_FILES="$(cat "${BUILD_DIR}/install_manifest.txt")"
+fi
+
 if [ "${CLEAN}" -eq 1 ]; then
     echo "removing build dir: ${BUILD_DIR}"
     rm -rf "${BUILD_DIR}"
@@ -158,7 +167,18 @@ else
     echo "skipping ctest (run-tests=${RUN_TESTS})"
 fi
 
-rm -rf "${INSTALL_PREFIX}"
+if [ -n "${PREVIOUS_INSTALL_FILES}" ]; then
+    echo "removing the files of the previous install"
+    while IFS= read -r path; do
+        [ -n "${path}" ] && rm -f -- "${path}"
+    done <<< "${PREVIOUS_INSTALL_FILES}"
+    # Directories are dropped only where this leaves them empty, so an install
+    # prefix shared with other software is left untouched.
+    sed -E 's#/[^/]+$##' <<< "${PREVIOUS_INSTALL_FILES}" | sort -u -r \
+        | while IFS= read -r dir; do
+            [ -n "${dir}" ] && rmdir -- "${dir}" 2> /dev/null || true
+        done
+fi
 
 cmake --install "${BUILD_DIR}"
 
