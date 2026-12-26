@@ -255,10 +255,12 @@ OMNI_SUBOP_API int32_t omni_subop_merge_sort_next(
     if (t->lastIdx == kEmpty) {
         /* First call: build the tournament. */
         if (t->values.empty()) {
-            /* Single stream: no tree needed. */
-            if (t->numStreams == 1 &&HasData(t, 0)) {
+            /* Single stream: no tree needed. lastIdx stays kEmpty so that
+             * every call re-checks has_data, as Omni's LoserTree does; a set
+             * lastIdx would send the next call into the tournament path,
+             * which indexes the (empty) node array. */
+            if (t->numStreams == 1 && HasData(t, 0)) {
                 if (wantEqual) *isEqual = 0;
-                t->lastIdx = 0;
                 return 0;
             }
             if (wantEqual) *isEqual = 0;

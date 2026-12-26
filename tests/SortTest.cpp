@@ -666,6 +666,48 @@ TEST(MergeSortKernel, SixtyFourWays)
     EXPECT_EQ(out, all);
 }
 
+TEST(MergeSortKernel, SingleStream)
+{
+    /* One stream means there is no tournament tree: every Next() call must
+     * re-check that stream, also after it has been advanced. */
+    EXPECT_EQ(runMerge({{1, 2, 3, 4, 5}}), (std::vector<int64_t>{1, 2, 3, 4, 5}));
+    EXPECT_EQ(runMerge({{7}}), (std::vector<int64_t>{7}));
+    EXPECT_EQ(runMerge({{}}), (std::vector<int64_t>{}));
+}
+
+TEST(MergeSortKernel, SingleStreamWithEqualFlag)
+{
+    MergeCtx ctx{{{2, 2, 5}}, {0}};
+    OmniSubOpMergeStreamOps ops{};
+    ops.ctx = &ctx;
+    ops.has_data = &McHasData;
+    ops.compare = &McCompare;
+
+    auto *tree = omni_subop_merge_sort_init(&ops, 1);
+    ASSERT_NE(tree, nullptr);
+
+    std::vector<int64_t> out;
+    std::vector<int32_t> equals;
+    for (;;) {
+        int32_t isEqual = -1;
+        int32_t winner = omni_subop_merge_sort_next(tree, &isEqual);
+        if (winner < 0) {
+            break;
+        }
+        out.push_back(ctx.streams[winner][ctx.pos[winner]]);
+        equals.push_back(isEqual);
+        McAdvance(&ctx, winner);
+    }
+    EXPECT_EQ(out, (std::vector<int64_t>{2, 2, 5}));
+    /* Nothing to tie with: the duplicates sit in the same stream. */
+    EXPECT_EQ(equals, (std::vector<int32_t>{0, 0, 0}));
+    /* The exhausted stream keeps reporting the end of the merge. */
+    int32_t isEqual = -1;
+    EXPECT_EQ(omni_subop_merge_sort_next(tree, &isEqual), -1);
+    EXPECT_EQ(isEqual, 0);
+    omni_subop_merge_sort_destroy(tree);
+}
+
 TEST(MergeSortKernel, IsEqualFlag)
 {
     MergeCtx ctx{{{1, 1, 2}, {1, 3}}, {0, 0}};
