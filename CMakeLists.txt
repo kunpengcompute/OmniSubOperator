@@ -172,6 +172,16 @@ set_target_properties(
                OUTPUT_NAME "omni_subop"
                POSITION_INDEPENDENT_CODE ON)
 
+# The C ABI has no name mangling, so a header/library version mismatch would
+# otherwise corrupt memory silently. Engines and this library are released
+# together, so the guard is applied at build/link/load time instead of a
+# runtime version handshake: SOVERSION makes the SONAME libomni_subop.so.<n>,
+# so linking against (or dlopen'ing) a library built for another ABI major
+# version fails loudly instead of running with a stale struct layout.
+# Keep this in sync with the ABI version documented for the micro-operator
+# (currently v5: BLOCKED kind, isNull/isNullRun, args.flags, result.blockedRows).
+set_target_properties(omni_subop PROPERTIES SOVERSION 5)
+
 # MD5 ships a CMake package so OmniOperator can consume the installed tree via
 # find_package(omni_suboperator). ESB in-tree builds keep using the
 # `omni_subop` target directly and do not depend on this install layout.
@@ -214,4 +224,15 @@ endif()
 
 if(OMNI_SUBOP_BUILD_VELOX_PLUGIN OR OMNI_SUBOP_BUILD_MD5_VELOX_PLUGIN)
     add_subdirectory(src/plugins/velox)
+endif()
+option(OMNI_SUBOP_BUILD_BENCH "Build the standalone micro-operator benchmark" OFF)
+
+if(OMNI_SUBOP_BUILD_BENCH)
+    # bench/ExtractStringsBench.cpp: kernel-only benchmark driving the C ABI
+    # with C++ accessor/sink callbacks. No Arrow or Auron dependency.
+    add_executable(omni_subop_bench bench/ExtractStringsBench.cpp)
+    target_link_libraries(omni_subop_bench PRIVATE omni_subop::omni_subop)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(omni_subop_bench PRIVATE -Wall -Wextra)
+    endif()
 endif()

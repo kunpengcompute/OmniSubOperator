@@ -24,6 +24,19 @@
 extern "C" {
 #endif
 
+/* C ABI version of this micro-operator. Bumped whenever the layout or the
+ * contract of the types below changes, and kept in sync with the library
+ * SOVERSION so a mismatched header/library pairing fails at link or load time
+ * instead of corrupting memory. v5: BLOCKED string kind, isNull/isNullRun
+ * accessor callbacks, args.flags and result.blockedRows. */
+#define OMNI_SUBOP_ABI_VERSION 5u
+
+/* args.flags bits */
+/* The OMNI_SUBOP_STRING_BLOCKED payloads of this batch are bit-inverted, which
+ * is how arrow-row stores descending sort options. The flag is per batch
+ * because every row of a batch shares one RowConverter / SortOptions. */
+#define OMNI_SUBOP_FLAG_BLOCKED_DESCENDING (1u << 0)
+
 typedef struct OmniSubOpExtractStringsArgs {
     /* Row pointers. Entries may be NULL (null row). */
     const char *const *rows;
@@ -45,6 +58,10 @@ typedef struct OmniSubOpExtractStringsArgs {
     int32_t resultOffset;
     OmniSubOpStringAccessor accessor;
     OmniSubOpStringSink sink;
+    /* v5: bit flags, see OMNI_SUBOP_FLAG_*. Appended at the end of the struct,
+     * so source that zero-initializes the args keeps working; binaries must be
+     * rebuilt, which the SOVERSION bump enforces. */
+    uint32_t flags;
 } OmniSubOpExtractStringsArgs;
 
 /* Optional execution counters; may be NULL. */
@@ -55,6 +72,8 @@ typedef struct OmniSubOpExtractStringsResult {
     uint32_t inlineRows;
     uint32_t contiguousRows;
     uint32_t multiPieceRows;
+    /* v5: rows decoded from OMNI_SUBOP_STRING_BLOCKED payloads. */
+    uint32_t blockedRows;
 } OmniSubOpExtractStringsResult;
 
 /*

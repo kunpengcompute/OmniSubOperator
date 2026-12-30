@@ -1,0 +1,17 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+[package]
+name = "omni-subop-sys"
+description = "Raw FFI bindings for the OmniSubOperator C ABI, with the kernel compiled in"
+version = "0.1.0"
+edition = "2021"
+publish = false
+links = "omni_subop"
+
+[build-dependencies]
+# The kernel is C++ and engine agnostic: compile it into a static library that
+# cargo links into the consumer (no prebuilt .so, no runtime lookup).
+cc = "1.2"
+# Bindings are generated from the header of the same checkout, so the Rust side
+# cannot drift from the C ABI (see docs 4.3.1).
+bindgen = "0.72"
